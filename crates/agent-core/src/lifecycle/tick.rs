@@ -201,7 +201,13 @@ fn file_share_allowed(event: &TelemetryEvent, allowlist: &str) -> bool {
     let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
         return false;
     };
-    if server.is_empty() || share.is_empty() {
+    if server.is_empty()
+        || share.is_empty()
+        || matches!(server, "." | "..")
+        || matches!(share, "." | "..")
+        || parts.clone().next().is_none()
+        || parts.any(|part| matches!(part, "" | "." | ".."))
+    {
         return false;
     }
     let root = format!(r"\\{server}\{share}");
@@ -1300,6 +1306,20 @@ mod tests {
                     allowlist,
                 ),
                 None
+            );
+        }
+
+        // Reject paths that can resolve outside the allowed share, or refer
+        // to the share root rather than a destination file.
+        for path in [
+            r"\\fileserver\approved\..\other\sensitive.txt",
+            r"\\fileserver\approved\.\sensitive.txt",
+            r"\\fileserver\approved\",
+        ] {
+            event.file_path = Some(path.to_string());
+            assert!(
+                !file_share_allowed(&event, r"\\fileserver\approved"),
+                "{path}"
             );
         }
 
