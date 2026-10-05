@@ -1064,10 +1064,14 @@ fn sanitize_windows_command_line(raw: &str) -> String {
 
 pub(crate) fn normalize_windows_path(raw: &str) -> String {
     let mut value = sanitize_windows_text(raw).replace('/', "\\");
-    if let Some(stripped) = value.strip_prefix(r"\\?\") {
+    if let Some(stripped) = value.strip_prefix(r"\\?\UNC\") {
+        value = format!(r"\\{stripped}");
+    } else if let Some(stripped) = value.strip_prefix(r"\\?\") {
         value = stripped.to_string();
     }
-    if let Some(stripped) = value.strip_prefix(r"\??\") {
+    if let Some(stripped) = value.strip_prefix(r"\??\UNC\") {
+        value = format!(r"\\{stripped}");
+    } else if let Some(stripped) = value.strip_prefix(r"\??\") {
         value = stripped.to_string();
     }
     if let Some(stripped) = value.strip_prefix(r"\Device\Mup\") {
@@ -1667,6 +1671,14 @@ mod tests {
         );
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn extended_unc_path_remains_a_file_share() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\fileserver\approved\sensitive.txt"),
+            r"\\fileserver\approved\sensitive.txt"
+        );
     }
 
     #[test]
