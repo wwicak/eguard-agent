@@ -90,7 +90,7 @@ jobs:
           EXPECTED_BRANCH=""
           case "$COMPAT" in
             15.0) EXPECTED_BRANCH="main" ;;
-            15.1) EXPECTED_BRANCH="feat/ztna" ;;
+            15.1) EXPECTED_BRANCH="ztna/pam" ;;
             *) echo "unsupported compatibility line: $COMPAT" >&2; exit 1 ;;
           esac
           case "$VERSION" in
