@@ -186,7 +186,15 @@ fn ensure_start_menu_shortcut() -> Result<()> {
     use std::process::Command;
 
     let exe = std::env::current_exe().context("resolve current tray executable path")?;
-    let programs_dir = PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs");
+    // Per-user Start Menu: the tray runs unelevated, and the all-users folder
+    // under ProgramData is not writable for standard users.
+    let programs_dir = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"));
+    if programs_dir.join("Eguard ZTNA.lnk").exists() {
+        return Ok(());
+    }
     std::fs::create_dir_all(&programs_dir)
         .with_context(|| format!("create start menu directory {}", programs_dir.display()))?;
     let shortcut_path = programs_dir.join("Eguard ZTNA.lnk");

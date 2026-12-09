@@ -1062,15 +1062,35 @@ fn build_status_icon(connected: bool) -> Result<Icon> {
     Icon::from_rgba(rgba, width, height).context("build tray status icon")
 }
 
+/// Tray icon bytes embedded at compile time. The previous implementation opened
+/// `CARGO_MANIFEST_DIR/assets/tray.ico` at *runtime*, i.e. a path on the CI build
+/// machine (`D:\a\eguard-agent\...`), so the tray crashed on every real endpoint
+/// with "open tray icon ...". Decode failures fall back to the generated icon.
+#[cfg(target_os = "windows")]
+const TRAY_ICON_BYTES: &[u8] = include_bytes!("../assets/tray.ico");
+
+#[cfg(target_os = "windows")]
+fn decode_embedded_icon() -> Option<image::RgbaImage> {
+    use std::io::Cursor;
+    ImageReader::new(Cursor::new(TRAY_ICON_BYTES))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()
+        .map(|img| img.into_rgba8())
+}
+
 fn load_base_icon_rgba() -> Result<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
-        let icon_path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/tray.ico");
-        let image = ImageReader::open(icon_path)
-            .with_context(|| format!("open tray icon {}", icon_path))?
-            .decode()
-            .with_context(|| format!("decode tray icon {}", icon_path))?
-            .into_rgba8();
+        if let Some(image) = decode_embedded_icon() {
+            let resized =
+                image::imageops::resize(&image, 16, 16, image::imageops::FilterType::Lanczos3);
+            return Ok(resized.into_raw());
+        }
+        let rgba32 = default_icon_rgba()?;
+        let image = image::RgbaImage::from_raw(32, 32, rgba32)
+            .ok_or_else(|| anyhow::anyhow!("build fallback icon image"))?;
         let resized =
             image::imageops::resize(&image, 16, 16, image::imageops::FilterType::Lanczos3);
         return Ok(resized.into_raw());
@@ -1083,15 +1103,11 @@ fn load_base_icon_rgba() -> Result<Vec<u8>> {
 fn default_icon() -> Result<Icon> {
     #[cfg(target_os = "windows")]
     {
-        let icon_path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/tray.ico");
-        let image = ImageReader::open(icon_path)
-            .with_context(|| format!("open tray icon {}", icon_path))?
-            .decode()
-            .with_context(|| format!("decode tray icon {}", icon_path))?
-            .into_rgba8();
-        let (width, height) = image.dimensions();
-        return Icon::from_rgba(image.into_raw(), width, height)
-            .context("build tray icon from ico");
+        if let Some(image) = decode_embedded_icon() {
+            let (width, height) = image.dimensions();
+            return Icon::from_rgba(image.into_raw(), width, height)
+                .context("build tray icon from ico");
+        }
     }
 
     #[allow(unreachable_code)]
