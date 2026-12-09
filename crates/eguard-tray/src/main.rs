@@ -111,6 +111,10 @@ async fn real_main() -> Result<()> {
             // Clear a marker left by an earlier intentional shutdown before the
             // watchdog starts. Otherwise the new watchdog can race this process,
             // observe the old marker, and exit immediately.
+            if !tray::claim_tray_instance() {
+                info!("tray already running in this session; exiting duplicate instance");
+                return Ok(());
+            }
             let _ = std::fs::remove_file(tray_shutdown_marker_path()?);
             start_tray_watchdog_if_needed()?;
             reconcile_pam_launches_on_startup()?;

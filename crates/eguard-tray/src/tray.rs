@@ -1166,6 +1166,60 @@ fn default_icon_rgba() -> Result<Vec<u8>> {
     Ok(rgba)
 }
 
+/// Single-instance guard. Every `handle-url` / `install.ps1` / Run-key start used
+/// to spawn another `tray` process; each one wrote the shared heartbeat file with
+/// its own pid, so every watchdog saw a "foreign" heartbeat and killed its parent
+/// in a loop. A per-session named mutex makes a second instance exit quietly.
+#[cfg(target_os = "windows")]
+const TRAY_MUTEX_NAME: &str = "Local\\eGuardZtnaTray";
+
+/// Non-owning probe: is another tray instance alive in this session?
+#[cfg(target_os = "windows")]
+pub fn is_tray_running() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<u16> = format!("{TRAY_MUTEX_NAME}\0").encode_utf16().collect();
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Owning claim for the `tray` command: returns false if another instance holds it.
+#[cfg(target_os = "windows")]
+pub fn claim_tray_instance() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = format!("{TRAY_MUTEX_NAME}\0").encode_utf16().collect();
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    false
+                } else {
+                    // Intentionally leaked: the mutex must live as long as the process.
+                    true
+                }
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn claim_tray_instance() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn is_tray_running() -> bool {
     false
 }
