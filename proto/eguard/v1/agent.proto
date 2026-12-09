@@ -147,9 +147,13 @@ message HeartbeatRequest {
   BaselineReport baseline_report = 6;
   string config_version = 7;
   int64 buffered_events = 8;
-  repeated ActiveZtnaSession ztna_sessions = 9;
-  string last_bookmark_version = 10;
+  // 9 and 10 are taken by sensor_health / reserved on the server side
+  // (fe_eguard maintenance/15.0). ZTNA fields live on 12/13 so a 15.1 server
+  // never decodes a ZTNA payload as SensorHealthReport.
+  reserved 9, 10;
   DlpStatus dlp_status = 11;
+  repeated ActiveZtnaSession ztna_sessions = 12;
+  string last_bookmark_version = 13;
 
   // Legacy compatibility fields.
   string compliance_status = 20;
