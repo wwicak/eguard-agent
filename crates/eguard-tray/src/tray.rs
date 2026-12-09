@@ -781,17 +781,18 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
 }
 
 fn spawn_launch(app_id: String, launcher: Option<String>, temp_token: Option<String>) {
-    std::thread::Builder::new()
-        .name(format!("ztna-launch-{app_id}"))
-        .spawn(move || {
-            if let Err(err) =
-                launch_bookmark_from_menu(&app_id, launcher.as_deref(), temp_token.as_deref())
-            {
-                error!(app_id = %app_id, error = %err, "tray launch failed");
-            }
-        })
-        .map(|_| ())
-        .unwrap_or_else(|err| error!(app_id = %app_id, error = %err, "spawn launch thread failed"));
+    let thread_name = format!("ztna-launch-{app_id}");
+    let log_app_id = app_id.clone();
+    let spawned = std::thread::Builder::new().name(thread_name).spawn(move || {
+        if let Err(err) =
+            launch_bookmark_from_menu(&app_id, launcher.as_deref(), temp_token.as_deref())
+        {
+            error!(app_id = %app_id, error = %err, "tray launch failed");
+        }
+    });
+    if let Err(err) = spawned {
+        error!(app_id = %log_app_id, error = %err, "spawn launch thread failed");
+    }
 }
 
 fn launch_bookmark_from_menu(
