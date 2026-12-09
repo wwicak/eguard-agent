@@ -607,6 +607,7 @@ fn tray_data_root() -> Result<PathBuf> {
         let path = PathBuf::from(r"C:\ProgramData\eGuard\tray");
         fs::create_dir_all(&path)
             .with_context(|| format!("create tray data dir {}", path.display()))?;
+        grant_tray_dir_to_users(&path);
         return Ok(path);
     }
 
@@ -615,6 +616,35 @@ fn tray_data_root() -> Result<PathBuf> {
     fs::create_dir_all(&path)
         .with_context(|| format!("create tray data dir {}", path.display()))?;
     Ok(path)
+}
+
+/// The agent service hardens `C:\ProgramData\eGuard` to SYSTEM/Administrators only
+/// (self-protect ACLs). The tray runs in the interactive user's session with a
+/// non-elevated token, so it would fail with "create tray data dir" and never
+/// launch. Grant BUILTIN\Users modify on the `tray` subfolder only (SID form so
+/// it is locale independent). Runs once per process; failures are logged, not fatal.
+#[cfg(target_os = "windows")]
+fn grant_tray_dir_to_users(path: &std::path::Path) {
+    use std::sync::OnceLock;
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let output = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
+            .arg(path)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/C", "/Q"])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                tracing::info!(path = %path.display(), "tray data dir ACL: granted Users modify");
+            }
+            Ok(out) => tracing::warn!(
+                path = %path.display(),
+                status = ?out.status,
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "tray data dir ACL grant failed; tray may be unable to start"
+            ),
+            Err(err) => tracing::warn!(path = %path.display(), error = %err, "icacls spawn failed"),
+        }
+    });
 }
 
 fn read_json_or_default<T>(path: &PathBuf) -> Result<T>

@@ -537,9 +537,19 @@ fn data_root() -> Result<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        let path = PathBuf::from(r"C:\ProgramData\eGuard\tray");
+        // Shared dir written by the agent service (bookmarks/sessions). The service
+        // hardens C:\ProgramData\eGuard to SYSTEM/Administrators, so a non-elevated
+        // tray may not be able to create/write here. Prefer it when usable, otherwise
+        // fall back to the per-user LocalAppData dir so the tray still launches
+        // (the agent grants Users modify on the shared dir on its next tick).
+        let shared = PathBuf::from(r"C:\ProgramData\eGuard\tray");
+        if fs::create_dir_all(&shared).is_ok() && dir_is_writable(&shared) {
+            return Ok(shared);
+        }
+        let base = dirs::data_local_dir().ok_or_else(|| anyhow!("resolve local data dir"))?;
+        let path = base.join("eGuard").join("tray");
         fs::create_dir_all(&path)
-            .with_context(|| format!("create tray data dir {}", path.display()))?;
+            .with_context(|| format!("create tray data dir {} (shared dir {} not writable)", path.display(), shared.display()))?;
         return Ok(path);
     }
 
@@ -548,6 +558,18 @@ fn data_root() -> Result<PathBuf> {
     fs::create_dir_all(&path)
         .with_context(|| format!("create tray data dir {}", path.display()))?;
     Ok(path)
+}
+
+#[cfg(target_os = "windows")]
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn read_json_or_default<T>(path: PathBuf) -> Result<T>
