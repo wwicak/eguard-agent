@@ -179,8 +179,16 @@ impl MenuAction {
 }
 
 fn build_menu() -> Result<(Menu, Vec<MenuAction>)> {
-    let bookmarks = BookmarkState::load_default().context("load bookmarks for tray")?;
-    let sessions = effective_sessions(&bookmarks).context("load effective sessions for tray")?;
+    // Never let a transient cache/read problem keep the tray icon from appearing;
+    // the menu is rebuilt on the next refresh tick anyway.
+    let bookmarks = BookmarkState::load_default().unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "load bookmarks for tray failed; using empty cache");
+        BookmarkState::default()
+    });
+    let sessions = effective_sessions(&bookmarks).unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "load effective sessions for tray failed; assuming none");
+        Vec::new()
+    });
     let launch_requests = LaunchRequestState::load_default().unwrap_or_default();
     let pam_launches = PamLaunchState::load_default().unwrap_or_default();
     let preferences = TrayPreferences::load_default().unwrap_or_default();
@@ -1213,9 +1221,12 @@ fn session_from_wireguard(bookmarks: &BookmarkState) -> Result<Option<crate::sta
     let mut cmd = Command::new(r"C:\Program Files\WireGuard\wg.exe");
     cmd.arg("show");
     configure_hidden_console_command(&mut cmd);
-    let output = cmd
-        .output()
-        .context("run wg show for tray session detection")?;
+    // WireGuard for Windows may not be installed (yet); that must not prevent
+    // the tray menu from building. Treat a missing/failing wg.exe as "no session".
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(_) => return Ok(None),
+    };
     if !output.status.success() {
         return Ok(None);
     }
