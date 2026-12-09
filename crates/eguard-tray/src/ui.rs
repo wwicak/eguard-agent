@@ -32,7 +32,16 @@ pub fn open_management_window() -> Result<()> {
         .build(&event_loop)
         .context("create ZTNA manager window")?;
 
-    let webview = WebViewBuilder::new()
+    // WebView2 writes its user-data folder next to the executable by default
+    // (C:\Program Files\eGuard), which an unelevated user cannot write to, so the
+    // manager window failed with "create ZTNA manager webview". Use a per-user dir.
+    let data_dir = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("eGuard")
+        .join("tray-webview");
+    let _ = fs::create_dir_all(&data_dir);
+    let mut web_context = wry::WebContext::new(Some(data_dir));
+    let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_html(manager_html())
         .with_ipc_handler(move |request| {
             let _ = proxy.send_event(request.body().clone());

@@ -721,15 +721,19 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
         .context("resolve tray action")?;
     info!(menu_id = raw, action = ?action, "tray menu action selected");
     match action {
+        // Launches wait on the agent (tunnel grant, PAM checkout, port probes) for
+        // up to ~45 s. Doing that on the tao event-loop thread froze the tray
+        // heartbeat, so the watchdog killed the tray mid-launch. Run them on a
+        // worker thread; the launch-request state file carries the outcome.
         MenuAction::LaunchBookmarkDefault { app_id } => {
-            launch_bookmark_from_menu(&app_id, None, None)?;
+            spawn_launch(app_id, None, None);
         }
         MenuAction::LaunchBookmarkWithLauncher { app_id, launcher } => {
-            launch_bookmark_from_menu(&app_id, Some(&launcher), None)?;
+            spawn_launch(app_id, Some(launcher), None);
         }
         MenuAction::LaunchBookmarkWithTempToken { app_id } => {
             if let Some(token) = prompt_for_temp_token()? {
-                launch_bookmark_from_menu(&app_id, None, Some(token.as_str()))?;
+                spawn_launch(app_id, None, Some(token));
             }
         }
         MenuAction::ToggleFavorite { app_id } => {
@@ -774,6 +778,20 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn spawn_launch(app_id: String, launcher: Option<String>, temp_token: Option<String>) {
+    std::thread::Builder::new()
+        .name(format!("ztna-launch-{app_id}"))
+        .spawn(move || {
+            if let Err(err) =
+                launch_bookmark_from_menu(&app_id, launcher.as_deref(), temp_token.as_deref())
+            {
+                error!(app_id = %app_id, error = %err, "tray launch failed");
+            }
+        })
+        .map(|_| ())
+        .unwrap_or_else(|err| error!(app_id = %app_id, error = %err, "spawn launch thread failed"));
 }
 
 fn launch_bookmark_from_menu(
