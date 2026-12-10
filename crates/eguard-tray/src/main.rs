@@ -78,8 +78,12 @@ async fn main() {
 }
 
 async fn real_main() -> Result<()> {
-    // askpass must not touch logs/start-menu/etc; it only prints the secret.
-    if std::env::args().nth(1).as_deref() == Some("askpass") {
+    // SSH_ASKPASS helper: ssh invokes `<SSH_ASKPASS> "<prompt>"` (no subcommand), so
+    // detect the mode via the env var the launcher sets. Must not touch logs/UI;
+    // it only prints the one-shot secret.
+    if std::env::var_os("EGUARD_ASKPASS_FILE").is_some()
+        || std::env::args().nth(1).as_deref() == Some("askpass")
+    {
         return pam::run_askpass();
     }
     init_logging();
