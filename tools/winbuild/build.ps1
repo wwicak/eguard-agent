@@ -10,7 +10,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-function Run { param([string]$Label, [scriptblock]$Cmd) Step $Label; & $Cmd 2>&1 | ForEach-Object { "$_" }; if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit $LASTEXITCODE)" } }
+function Run {
+  param([string]$Label, [scriptblock]$Cmd)
+  Step $Label
+  # Native tools (cargo/git/zig) write progress to stderr; under EAP=Stop PS5 turns that into a terminating error.
+  $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'; $global:LASTEXITCODE = 0
+  try { & $Cmd 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } }
+  finally { $ErrorActionPreference = $prev }
+  if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit $LASTEXITCODE)" }
+}
 $BR = 'E:\build'
 $SRC = "$BR\src\eguard-agent"
 $OUT = "$BR\out\$Version"
