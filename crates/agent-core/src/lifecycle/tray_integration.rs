@@ -253,6 +253,13 @@ impl AgentRuntime {
         match command {
             TrayCommand::Disconnect { session_id } => {
                 if self.ztna_last_session_id.as_deref() == Some(session_id.as_str()) {
+                    // The agent only has one active ZTNA target; stopping the session
+                    // without clearing it made ensure_ztna_tunnel_if_due() re-request a
+                    // grant on the next tick (~1 s), so "Disconnect" looked like a no-op.
+                    self.config.ztna_app_id = None;
+                    self.config.ztna_forward_host = None;
+                    self.config.ztna_forward_port = None;
+                    self.ztna_last_request_unix = None;
                     self.stop_ztna_session(Some("disconnected from tray request"))
                         .await;
                 } else {
