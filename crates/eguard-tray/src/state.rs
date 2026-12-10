@@ -48,6 +48,24 @@ pub struct BookmarkEntry {
     pub display_hint: Option<String>,
     #[serde(default)]
     pub user_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<BookmarkCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct BookmarkCredential {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub credential_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -719,6 +737,9 @@ mod tests {
                 target_port: Some(80),
                 display_hint: None,
                 user_hint: None,
+                credentials: Vec::new(),
+                policy_decision: None,
+                policy_reason: None,
             }],
         };
         write_json(bookmark_cache_path().expect("bookmark path"), &initial)
