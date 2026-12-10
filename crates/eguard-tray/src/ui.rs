@@ -2,8 +2,9 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -13,15 +14,37 @@ use tao::window::WindowBuilder;
 use tracing::{error, info};
 use wry::{WebView, WebViewBuilder};
 
-use crate::app::uninstall_agent_with_token;
-use crate::launcher::{cleanup_pam_launch, launch_bookmark};
-use crate::state::{
-    bookmark_cache_path, clear_launch_request_entry, command_queue_path, dlp_state_path,
-    launch_request_state_path, pam_launch_state_path, session_state_path, tray_heartbeat_path,
-    upsert_launch_request_entry, BookmarkEntry, BookmarkState, DlpState, LaunchRequestEntry,
-    LaunchRequestState, PamLaunchState, SessionEntry, SessionState, TrayCommand, TrayCommandQueue,
-    TrayPreferences,
+use crate::app::{set_tray_autostart, uninstall_agent_with_token};
+use crate::launcher::{
+    cleanup_pam_launch, launch_bookmark, launch_launch_request_with_session_fallback,
 };
+use crate::protocol::LaunchRequest;
+use crate::state::{
+    bookmark_cache_path, clear_launch_request_entry, command_queue_path, detect_installed_clients,
+    dlp_state_path, launch_request_state_path, pam_launch_state_path, render_args,
+    resolve_launcher, session_state_path, tray_heartbeat_path, upsert_launch_request_entry,
+    ArgContext, BookmarkEntry, BookmarkState, DetectedClient, DlpState, LaunchRequestEntry,
+    LaunchRequestState, LauncherChoice, PamLaunchState, SessionEntry, SessionState, TrayCommand,
+    TrayCommandQueue, TrayPreferences,
+};
+use crate::toast::{launch_outcome_toast, notify_toast};
+use crate::ui_model::{
+    build_ui_apps, dns_targets, effective_launcher_override, export_folder_name,
+    gateway_handshake_ok, normalize_proto, parse_server_endpoint, parse_wg_handshakes,
+    remember_app_choice, set_favorite, validate_preferences, BookmarkExtrasFile, UiApp,
+    MANUAL_CREDENTIAL_ID,
+};
+
+/// Environment variable the tray sets to open the manager on a given tab.
+pub const MANAGER_TAB_ENV: &str = "EGUARD_MANAGER_TAB";
+const AGENT_CONFIG_PATH: &str = r"C:\ProgramData\eGuard\agent.conf";
+const LOG_DIR: &str = r"C:\ProgramData\eGuard\logs";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Results of user-initiated actions, surfaced on the next state push.
+static LAST_ACTION: Mutex<Option<ActionResult>> = Mutex::new(None);
+static DETECTED_CLIENTS: Mutex<Option<Vec<DetectedClient>>> = Mutex::new(None);
+static CONNECTION_TEST: Mutex<Option<ConnectionTest>> = Mutex::new(None);
 
 pub fn open_management_window() -> Result<()> {
     let event_loop = EventLoopBuilder::<String>::with_user_event().build();
@@ -41,7 +64,20 @@ pub fn open_management_window() -> Result<()> {
         .join("tray-webview");
     let _ = fs::create_dir_all(&data_dir);
     let mut web_context = wry::WebContext::new(Some(data_dir));
+    let initial_tab = std::env::var(MANAGER_TAB_ENV)
+        .ok()
+        .filter(|tab| {
+            matches!(
+                tab.as_str(),
+                "applications" | "sessions" | "device" | "settings" | "diagnostic" | "logs"
+            )
+        })
+        .unwrap_or_else(|| "applications".to_string());
     let webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_initialization_script(&format!(
+            "window.__EGUARD_INITIAL_TAB = {};",
+            json_for_script(&initial_tab)
+        ))
         .with_html(manager_html())
         .with_ipc_handler(move |request| {
             let _ = proxy.send_event(request.body().clone());
@@ -76,6 +112,52 @@ pub fn open_management_window() -> Result<()> {
 
 fn handle_ipc(message: String) -> Result<()> {
     let request: UiRequest = serde_json::from_str(&message).context("parse UI request")?;
+    let kind = request.kind();
+    let result = dispatch_ipc(request);
+    if let Some(kind) = kind {
+        match &result {
+            Ok(Some(message)) => set_last_action(kind, true, message.clone()),
+            Ok(None) => {}
+            Err(err) => set_last_action(kind, false, format!("{err:#}")),
+        }
+    }
+    result.map(|_| ())
+}
+
+/// Returns an optional user-facing success message for actions with feedback.
+fn dispatch_ipc(request: UiRequest) -> Result<Option<String>> {
+    match request {
+        UiRequest::GetPreferences => {}
+        UiRequest::SavePreferences { preferences } => return save_preferences(*preferences),
+        UiRequest::DetectClients => {
+            let clients = detect_installed_clients();
+            let count = clients.len();
+            *lock(&DETECTED_CLIENTS) = Some(clients);
+            return Ok(Some(format!("Detected {count} installed client(s).")));
+        }
+        UiRequest::TestClient { proto, launcher } => return test_client(&proto, &launcher),
+        UiRequest::ConnectWith {
+            app_id,
+            launcher,
+            credential_id,
+            remember,
+        } => return connect_with(&app_id, &launcher, credential_id, remember),
+        UiRequest::SetFavorite { app_id, favorite } => {
+            let mut preferences = TrayPreferences::load_default().unwrap_or_default();
+            set_favorite(&mut preferences, &app_id, favorite);
+            preferences.save_default()?;
+        }
+        UiRequest::TestConnection => {
+            start_connection_test();
+            return Ok(Some("Connection test started.".to_string()));
+        }
+        UiRequest::ExportLogs => return export_logs().map(Some),
+        other => dispatch_legacy_ipc(other)?,
+    }
+    Ok(None)
+}
+
+fn dispatch_legacy_ipc(request: UiRequest) -> Result<()> {
     match request {
         UiRequest::Refresh => {}
         UiRequest::OpenApp { app_id } => queue_open_app(&app_id)?,
@@ -84,8 +166,469 @@ fn handle_ipc(message: String) -> Result<()> {
         UiRequest::DisconnectAll => disconnect_all_sessions()?,
         UiRequest::AcknowledgeDlp { detected_at_unix } => acknowledge_dlp(detected_at_unix)?,
         UiRequest::UninstallWithToken { token } => uninstall_agent_with_token(&token)?,
+        _ => {}
     }
     Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_last_action(kind: &str, ok: bool, message: String) {
+    *lock(&LAST_ACTION) = Some(ActionResult {
+        kind: kind.to_string(),
+        ok,
+        message,
+        at_unix: now_unix(),
+    });
+}
+
+fn save_preferences(mut preferences: TrayPreferences) -> Result<Option<String>> {
+    validate_preferences(&preferences)?;
+    let current = TrayPreferences::load_default().unwrap_or_default();
+    // The Settings page edits clients/general only; keep runtime-managed lists
+    // (favorites, recents, DLP acknowledgement) as they are on disk.
+    preferences.favorite_app_ids = current.favorite_app_ids;
+    preferences.recent_launches = current.recent_launches;
+    preferences.acknowledged_dlp_detection_unix = current.acknowledged_dlp_detection_unix;
+    let autostart_changed = preferences.general.autostart != current.general.autostart;
+    preferences.save_default()?;
+    if autostart_changed {
+        set_tray_autostart(preferences.general.autostart)
+            .context("preferences saved, but updating Windows startup failed")?;
+    }
+    Ok(Some("Settings saved.".to_string()))
+}
+
+fn test_client(proto: &str, launcher: &str) -> Result<Option<String>> {
+    let proto = normalize_proto(proto);
+    let mut preferences = TrayPreferences::load_default().unwrap_or_default();
+    // Resolve through the shared resolver using a throw-away per-app override so
+    // test results match what a real launch would pick.
+    let probe_app = "__eguard_test_client__";
+    remember_app_choice(&mut preferences, probe_app, launcher, None);
+    match resolve_launcher(&preferences, proto, probe_app) {
+        LauncherChoice::Auto => Ok(Some(format!(
+            "{} uses automatic detection; nothing to launch.",
+            proto.to_ascii_uppercase()
+        ))),
+        LauncherChoice::BuiltIn(id) => {
+            let found = detect_installed_clients()
+                .into_iter()
+                .find(|client| client.proto == proto && client.id == id);
+            match (id, found) {
+                ("html5", _) | ("system", _) => Ok(Some(format!("Built-in `{id}` is available."))),
+                (_, Some(client)) => {
+                    spawn_detached(Path::new(&client.path), &[])?;
+                    Ok(Some(format!("Launched {} ({}).", client.name, client.path)))
+                }
+                (_, None) => Err(anyhow::anyhow!(
+                    "built-in client `{id}` was not found on this device"
+                )),
+            }
+        }
+        LauncherChoice::Custom(client) => {
+            let sample = ArgContext {
+                host: Some("example.internal".into()),
+                port: Some(22),
+                user: Some("user".into()),
+                url: Some("https://example.internal/".into()),
+                app_id: "test".into(),
+                session_id: "test".into(),
+                password_file: Some("password.txt".into()),
+            };
+            let preview = render_args(&client.args, &sample)?;
+            let path = resolve_executable(&client.path)
+                .with_context(|| format!("executable `{}` was not found", client.path))?;
+            spawn_detached(&path, &[])?;
+            Ok(Some(format!(
+                "Launched {}. Sample arguments: {}",
+                client.name,
+                preview.join(" ")
+            )))
+        }
+    }
+}
+
+fn resolve_executable(raw: &str) -> Option<PathBuf> {
+    let candidate = PathBuf::from(raw.trim().trim_matches('"'));
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.components().count() != 1 {
+        return None;
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(&candidate))
+            .find(|path| path.is_file())
+    })
+}
+
+fn spawn_detached(path: &Path, args: &[String]) -> Result<()> {
+    std::process::Command::new(path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {}", path.display()))?;
+    Ok(())
+}
+
+fn connect_with(
+    app_id: &str,
+    launcher: &str,
+    credential_id: Option<i64>,
+    remember: bool,
+) -> Result<Option<String>> {
+    let bookmarks = BookmarkState::load_default()?;
+    let bookmark = bookmarks
+        .bookmarks
+        .into_iter()
+        .find(|bookmark| bookmark.app_id == app_id)
+        .with_context(|| format!("find bookmark {app_id}"))?;
+    let mut request = LaunchRequest::parse(&bookmark.launch_uri)
+        .with_context(|| format!("parse launch uri for {app_id}"))?;
+    request.launcher = effective_launcher_override(request.launcher.as_deref(), launcher);
+    // credential_id: null = bookmark default, 0 = Manual (no PAM credential),
+    // >0 = a specific server credential.
+    match credential_id {
+        Some(MANUAL_CREDENTIAL_ID) => request.credential_id = None,
+        Some(id) => request.credential_id = Some(id),
+        None => {}
+    }
+    if remember {
+        let mut preferences = TrayPreferences::load_default().unwrap_or_default();
+        let remembered = credential_id.filter(|id| *id > 0);
+        remember_app_choice(&mut preferences, app_id, launcher, remembered);
+        preferences.save_default()?;
+    }
+    let target = bookmark
+        .target_host
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| app_id.to_string());
+    let _ = upsert_launch_request_entry(LaunchRequestEntry::connecting(
+        app_id,
+        &target,
+        request.launcher.as_deref(),
+    ));
+    queue_command(TrayCommand::OpenApp {
+        app_id: app_id.to_string(),
+        forward_host: bookmark.target_host.clone(),
+        forward_port: bookmark.target_port.map(|port| port as u16),
+    })?;
+    let app_name = bookmark.name.clone();
+    let app_id_owned = app_id.to_string();
+    // Launch waits on tunnel grant / PAM checkout; keep the window responsive.
+    std::thread::Builder::new()
+        .name(format!("ztna-connect-with-{app_id}"))
+        .spawn(move || {
+            let result = launch_launch_request_with_session_fallback(&request);
+            report_launch_outcome(
+                &app_id_owned,
+                &target,
+                request.launcher.as_deref(),
+                &app_name,
+                result,
+            );
+        })
+        .context("spawn launch thread")?;
+    Ok(Some(format!("Connecting to {}…", bookmark.name)))
+}
+
+fn report_launch_outcome(
+    app_id: &str,
+    target: &str,
+    launcher: Option<&str>,
+    app_name: &str,
+    result: Result<()>,
+) {
+    match &result {
+        Ok(()) => {
+            let _ = clear_launch_request_entry(app_id);
+            notify_toast(launch_outcome_toast(app_name, Ok(())));
+        }
+        Err(err) => {
+            let message = err.to_string();
+            if !message.to_ascii_lowercase().contains("pending approval") {
+                let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+                    app_id,
+                    target,
+                    launcher,
+                    message.clone(),
+                ));
+                error!(app_id, error = %message, "manager launch failed");
+            }
+            notify_toast(launch_outcome_toast(app_name, Err(&message)));
+        }
+    }
+}
+
+fn start_connection_test() {
+    {
+        let mut slot = lock(&CONNECTION_TEST);
+        if slot.as_ref().is_some_and(|test| test.running) {
+            return;
+        }
+        *slot = Some(ConnectionTest::running());
+    }
+    let spawned = std::thread::Builder::new()
+        .name("ztna-connection-test".into())
+        .spawn(|| {
+            let result = run_connection_test();
+            *lock(&CONNECTION_TEST) = Some(result);
+        });
+    if spawned.is_err() {
+        *lock(&CONNECTION_TEST) = None;
+    }
+}
+
+fn run_connection_test() -> ConnectionTest {
+    let started = Instant::now();
+    let mut details = Vec::new();
+    let config_path = Path::new(AGENT_CONFIG_PATH);
+
+    let controller_ok = match read_agent_config_value(config_path, "agent", "server_addr")
+        .as_deref()
+        .and_then(parse_server_endpoint)
+    {
+        Some((host, port)) => match tcp_probe(&host, port) {
+            Ok(elapsed) => {
+                details.push(check_row(
+                    "Controller",
+                    true,
+                    format!("{host}:{port} reachable in {} ms", elapsed.as_millis()),
+                ));
+                true
+            }
+            Err(err) => {
+                details.push(check_row(
+                    "Controller",
+                    false,
+                    format!("{host}:{port}: {err}"),
+                ));
+                false
+            }
+        },
+        None => {
+            details.push(check_row(
+                "Controller",
+                false,
+                "server_addr is not configured in agent.conf".into(),
+            ));
+            false
+        }
+    };
+
+    let gateway_ok = match wireguard_handshakes() {
+        Ok(handshakes) if handshakes.is_empty() => {
+            details.push(check_row(
+                "Gateway",
+                false,
+                "No WireGuard tunnel is up".into(),
+            ));
+            Some(false)
+        }
+        Ok(handshakes) => {
+            let ok = gateway_handshake_ok(&handshakes);
+            let summary = handshakes
+                .iter()
+                .map(|(iface, age)| match age {
+                    Some(age) => format!("{iface}: handshake {age}s ago"),
+                    None => format!("{iface}: no handshake yet"),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            details.push(check_row("Gateway", ok, summary));
+            Some(ok)
+        }
+        Err(err) => {
+            details.push(check_row(
+                "Gateway",
+                false,
+                format!("Handshake status unavailable: {err}"),
+            ));
+            None
+        }
+    };
+
+    let bookmarks = BookmarkState::load_default().unwrap_or_default().bookmarks;
+    let hosts = dns_targets(&bookmarks, 8);
+    let mut dns_ok = true;
+    for host in &hosts {
+        match resolve_with_timeout(host, 0) {
+            Ok(addrs) => details.push(check_row(
+                "DNS",
+                true,
+                format!(
+                    "{host} → {}",
+                    addrs
+                        .iter()
+                        .map(|a| a.ip().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )),
+            Err(err) => {
+                dns_ok = false;
+                details.push(check_row("DNS", false, format!("{host}: {err}")));
+            }
+        }
+    }
+    if hosts.is_empty() {
+        details.push(check_row(
+            "DNS",
+            true,
+            "No application host names to resolve".into(),
+        ));
+    }
+
+    ConnectionTest {
+        running: false,
+        controller_ok: Some(controller_ok),
+        gateway_ok,
+        dns_ok: Some(dns_ok),
+        details,
+        finished_at_unix: Some(now_unix()),
+        duration_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn check_row(name: &str, ok: bool, detail: String) -> ConnectionCheck {
+    ConnectionCheck {
+        name: name.to_string(),
+        ok,
+        detail,
+    }
+}
+
+/// DNS resolution on a helper thread so a stuck resolver cannot exceed the budget.
+fn resolve_with_timeout(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let query = (host.to_string(), port);
+    std::thread::spawn(move || {
+        let result = query
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect::<Vec<_>>());
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(_)) => Err(anyhow::anyhow!("no addresses")),
+        Ok(Err(err)) => Err(anyhow::anyhow!("resolve failed: {err}")),
+        Err(_) => Err(anyhow::anyhow!("resolve timed out after 3 s")),
+    }
+}
+
+fn tcp_probe(host: &str, port: u16) -> Result<Duration> {
+    let started = Instant::now();
+    let addrs = resolve_with_timeout(host, port)?;
+    let mut last_err = None;
+    for addr in addrs {
+        let remaining = PROBE_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match std::net::TcpStream::connect_timeout(&addr, remaining) {
+            Ok(_) => return Ok(started.elapsed()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(match last_err {
+        Some(err) => anyhow::anyhow!("TCP connect failed: {err}"),
+        None => anyhow::anyhow!("TCP connect timed out after 3 s"),
+    })
+}
+
+fn wireguard_handshakes() -> Result<Vec<(String, Option<i64>)>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let wg = Path::new(r"C:\Program Files\WireGuard\wg.exe");
+    if !wg.is_file() {
+        anyhow::bail!("wg.exe not installed");
+    }
+    let mut child = std::process::Command::new(wg)
+        .args(["show", "all", "latest-handshakes"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("run wg.exe")?;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut out = String::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                let _ = stdout.read_to_string(&mut out);
+            }
+            if !status.success() {
+                anyhow::bail!("wg.exe exited with {status} (administrator rights may be required)");
+            }
+            return Ok(parse_wg_handshakes(&out, now_unix()));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            anyhow::bail!("wg.exe timed out after 3 s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn export_logs() -> Result<String> {
+    let desktop = dirs::desktop_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Desktop")))
+        .context("locate Desktop folder")?;
+    let destination = desktop.join(export_folder_name(now_unix()));
+    let copied = copy_dir_best_effort(Path::new(LOG_DIR), &destination)?;
+    if copied.0 == 0 {
+        anyhow::bail!("no log files could be copied from {LOG_DIR}");
+    }
+    let skipped = if copied.1 > 0 {
+        format!(" ({} file(s) skipped)", copied.1)
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "Exported {} file(s) to {}{skipped}",
+        copied.0,
+        destination.display()
+    ))
+}
+
+/// Recursive copy; files that cannot be read are skipped. Returns (copied, skipped).
+fn copy_dir_best_effort(source: &Path, destination: &Path) -> Result<(usize, usize)> {
+    fs::create_dir_all(destination).with_context(|| format!("create {}", destination.display()))?;
+    let mut copied = 0;
+    let mut skipped = 0;
+    for entry in fs::read_dir(source).with_context(|| format!("read {}", source.display()))? {
+        let Ok(entry) = entry else {
+            skipped += 1;
+            continue;
+        };
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            match copy_dir_best_effort(&path, &target) {
+                Ok((c, s)) => {
+                    copied += c;
+                    skipped += s;
+                }
+                Err(_) => skipped += 1,
+            }
+        } else if fs::copy(&path, &target).is_ok() {
+            copied += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((copied, skipped))
 }
 
 fn push_state_to_webview(webview: &WebView) {
@@ -179,12 +722,102 @@ fn queue_command(command: TrayCommand) -> Result<()> {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum UiRequest {
     Refresh,
-    OpenApp { app_id: String },
-    RetryApp { app_id: String },
-    Disconnect { session_id: String },
+    OpenApp {
+        app_id: String,
+    },
+    RetryApp {
+        app_id: String,
+    },
+    Disconnect {
+        session_id: String,
+    },
     DisconnectAll,
-    AcknowledgeDlp { detected_at_unix: i64 },
-    UninstallWithToken { token: String },
+    AcknowledgeDlp {
+        detected_at_unix: i64,
+    },
+    UninstallWithToken {
+        token: String,
+    },
+    GetPreferences,
+    SavePreferences {
+        preferences: Box<TrayPreferences>,
+    },
+    DetectClients,
+    TestClient {
+        proto: String,
+        launcher: String,
+    },
+    ConnectWith {
+        app_id: String,
+        #[serde(default)]
+        launcher: String,
+        #[serde(default)]
+        credential_id: Option<i64>,
+        #[serde(default)]
+        remember: bool,
+    },
+    SetFavorite {
+        app_id: String,
+        favorite: bool,
+    },
+    TestConnection,
+    ExportLogs,
+}
+
+impl UiRequest {
+    /// Actions whose outcome is reported back to the page via `last_action`.
+    fn kind(&self) -> Option<&'static str> {
+        Some(match self {
+            UiRequest::SavePreferences { .. } => "save_preferences",
+            UiRequest::DetectClients => "detect_clients",
+            UiRequest::TestClient { .. } => "test_client",
+            UiRequest::ConnectWith { .. } => "connect_with",
+            UiRequest::SetFavorite { .. } => "set_favorite",
+            UiRequest::TestConnection => "test_connection",
+            UiRequest::ExportLogs => "export_logs",
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ActionResult {
+    kind: String,
+    ok: bool,
+    message: String,
+    at_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConnectionCheck {
+    name: String,
+    ok: bool,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConnectionTest {
+    running: bool,
+    controller_ok: Option<bool>,
+    gateway_ok: Option<bool>,
+    dns_ok: Option<bool>,
+    details: Vec<ConnectionCheck>,
+    finished_at_unix: Option<i64>,
+    duration_ms: u64,
+}
+
+impl ConnectionTest {
+    fn running() -> Self {
+        Self {
+            running: true,
+            controller_ok: None,
+            gateway_ok: None,
+            dns_ok: None,
+            details: Vec::new(),
+            finished_at_unix: None,
+            duration_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -195,8 +828,12 @@ struct UiState {
     degraded: bool,
     errors: Vec<String>,
     diagnostics: Vec<DiagnosticRow>,
-    bookmarks: Vec<BookmarkEntry>,
+    bookmarks: Vec<UiApp>,
     sessions: Vec<SessionEntry>,
+    preferences: TrayPreferences,
+    detected_clients: Vec<DetectedClient>,
+    connection_test: Option<ConnectionTest>,
+    last_action: Option<ActionResult>,
     pending_requests: Vec<LaunchRequestEntry>,
     command_queue_depth: usize,
     dlp: DlpState,
@@ -277,10 +914,17 @@ fn load_ui_state() -> UiState {
         .commands
         .len();
     let dlp = load_or_default::<DlpState>("DLP state", &mut errors);
-    let dlp_acknowledged = TrayPreferences::load_default()
-        .ok()
-        .zip(dlp.last_detection_unix)
-        .is_some_and(|(preferences, detected)| preferences.is_dlp_detection_acknowledged(detected));
+    let preferences = match TrayPreferences::load_default() {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            errors.push(format!("Failed to load preferences: {err}"));
+            TrayPreferences::default()
+        }
+    };
+    let dlp_acknowledged = dlp
+        .last_detection_unix
+        .is_some_and(|detected| preferences.is_dlp_detection_acknowledged(detected));
+    let bookmark_extras = load_or_default::<BookmarkExtrasFile>("bookmark extras", &mut Vec::new());
     let diagnostics = build_diagnostics();
     let stale = diagnostics.iter().any(|diag| {
         diag.name == "Sessions" && diag.age_seconds.map(|age| age > 300).unwrap_or(false)
@@ -324,8 +968,21 @@ fn load_ui_state() -> UiState {
         degraded: !errors.is_empty() || stale,
         errors,
         diagnostics,
-        bookmarks,
+        bookmarks: build_ui_apps(
+            bookmarks,
+            &bookmark_extras.bookmarks,
+            &preferences,
+            |bookmark| {
+                LaunchRequest::parse(&bookmark.launch_uri)
+                    .ok()
+                    .and_then(|request| request.credential_id)
+            },
+        ),
         sessions,
+        preferences,
+        detected_clients: lock(&DETECTED_CLIENTS).clone().unwrap_or_default(),
+        connection_test: lock(&CONNECTION_TEST).clone(),
+        last_action: lock(&LAST_ACTION).clone(),
         pending_requests,
         command_queue_depth,
         dlp,
@@ -389,7 +1046,7 @@ where
     T: serde::de::DeserializeOwned + Default,
 {
     let path = match label {
-        "bookmarks" => bookmark_cache_path(),
+        "bookmarks" | "bookmark extras" => bookmark_cache_path(),
         "sessions" => session_state_path(),
         "launch requests" => launch_request_state_path(),
         "PAM launches" => pam_launch_state_path(),
@@ -451,7 +1108,7 @@ fn build_diagnostics() -> Vec<DiagnosticRow> {
 }
 
 fn load_device_info() -> DeviceInfo {
-    let config_path = Path::new(r"C:\ProgramData\eGuard\agent.conf");
+    let config_path = Path::new(AGENT_CONFIG_PATH);
     let agent_binary = Path::new(r"C:\Program Files\eGuard\eguard-agent.exe");
     let agent_binary_modified = fs::metadata(agent_binary)
         .and_then(|metadata| metadata.modified())
