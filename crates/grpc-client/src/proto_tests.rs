@@ -54,7 +54,9 @@ fn agent_proto_imports_domain_protos_and_declares_eight_rpc_agent_service() {
         .nth(1)
         .and_then(|tail| tail.split('}').next())
         .expect("agent service block");
-    assert_eq!(service_block.matches("rpc ").count(), 8);
+    // 8 original RPCs + UploadArtifact (74ecdd1).
+    assert_eq!(service_block.matches("rpc ").count(), 9);
+    assert!(AGENT_PROTO.contains("rpc UploadArtifact("));
     assert!(AGENT_PROTO.contains("rpc GetPolicy("));
     assert!(AGENT_PROTO.contains("rpc DownloadRuleBundle("));
 }

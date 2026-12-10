@@ -428,11 +428,15 @@ fn alternate_grpc_server_addr_switches_known_agent_ports() {
         Some("10.0.0.1:50053")
     );
 
-    let c_https = Client::new("https://agent.example:50053".to_string());
+    let c_https = Client::new("https://agent.example:50052".to_string());
     assert_eq!(
         c_https.alternate_grpc_server_addr().as_deref(),
-        Some("https://agent.example:50052")
+        Some("https://agent.example:50053")
     );
+
+    // Fallback is one-way since 74ecdd1: 50053 has no alternate.
+    let c_alt = Client::new("https://agent.example:50053".to_string());
+    assert_eq!(c_alt.alternate_grpc_server_addr(), None);
 }
 
 #[test]
