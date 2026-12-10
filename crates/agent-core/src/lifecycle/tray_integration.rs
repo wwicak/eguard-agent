@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use grpc_client::ZtnaBookmarkListEnvelope;
+use grpc_client::{BookmarkCredential, ZtnaBookmarkListEnvelope};
 use pam::PamHttpClient;
 use serde::{Deserialize, Serialize};
 use tokio::time::{timeout, Duration};
@@ -78,6 +78,12 @@ struct BookmarkEntry {
     display_hint: Option<String>,
     #[serde(default)]
     user_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    credentials: Vec<BookmarkCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -732,6 +738,9 @@ fn bookmark_state_from_envelope(payload: &ZtnaBookmarkListEnvelope) -> BookmarkS
                 } else {
                     Some(bookmark.user_hint.clone())
                 },
+                credentials: bookmark.credentials.clone(),
+                policy_decision: bookmark.policy_decision.clone(),
+                policy_reason: bookmark.policy_reason.clone(),
             })
             .collect(),
     }
@@ -748,7 +757,7 @@ mod tests {
     };
     use crate::config::AgentConfig;
     use crate::lifecycle::{shared_env_var_lock, AgentRuntime};
-    use grpc_client::{ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope};
+    use grpc_client::{BookmarkCredential, ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope};
     use ztna::LocalForwardManager;
 
     #[tokio::test]
@@ -928,6 +937,14 @@ mod tests {
                     target_port: 22,
                     display_hint: String::new(),
                     user_hint: "admin".to_string(),
+                    credentials: vec![BookmarkCredential {
+                        id: 42,
+                        label: "Prod root".to_string(),
+                        username: "root".to_string(),
+                        credential_type: "password".to_string(),
+                    }],
+                    policy_decision: Some("deny".to_string()),
+                    policy_reason: Some("device not compliant".to_string()),
                 }],
             }));
 
@@ -943,6 +960,25 @@ mod tests {
         assert_eq!(state.bookmarks.len(), 1);
         assert_eq!(state.bookmarks[0].app_id, "app-1");
         assert_eq!(state.bookmarks[0].app_type, "ssh");
+        assert_eq!(state.bookmarks[0].credentials.len(), 1);
+        assert_eq!(state.bookmarks[0].credentials[0].id, 42);
+        assert_eq!(state.bookmarks[0].credentials[0].username, "root");
+        assert_eq!(state.bookmarks[0].policy_decision.as_deref(), Some("deny"));
+        assert_eq!(
+            state.bookmarks[0].policy_reason.as_deref(),
+            Some("device not compliant")
+        );
+
+        let raw: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(bookmark_state_path().expect("bookmark path"))
+                .expect("read raw bookmark json"),
+        )
+        .expect("parse raw bookmark json");
+        let entry = &raw["bookmarks"][0];
+        assert_eq!(entry["credentials"][0]["label"], "Prod root");
+        assert_eq!(entry["credentials"][0]["credential_type"], "password");
+        assert_eq!(entry["policy_decision"], "deny");
+        assert_eq!(entry["policy_reason"], "device not compliant");
     }
 
     #[tokio::test]
@@ -1029,6 +1065,7 @@ mod tests {
                     target_port: 22,
                     display_hint: String::new(),
                     user_hint: "admin".to_string(),
+                    ..Default::default()
                 }],
             }));
 
@@ -1071,6 +1108,9 @@ mod tests {
                 target_port: Some(22),
                 display_hint: None,
                 user_hint: Some("admin".to_string()),
+                credentials: Vec::new(),
+                policy_decision: None,
+                policy_reason: None,
             }],
         };
         super::write_json(&bookmark_state_path().expect("bookmark path"), &initial)
@@ -1117,6 +1157,9 @@ mod tests {
                 target_port: Some(22),
                 display_hint: None,
                 user_hint: Some("admin".to_string()),
+                credentials: Vec::new(),
+                policy_decision: None,
+                policy_reason: None,
             }],
         };
         super::write_json(&bookmark_state_path().expect("bookmark path"), &initial)
