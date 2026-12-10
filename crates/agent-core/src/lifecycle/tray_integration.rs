@@ -241,7 +241,13 @@ impl AgentRuntime {
                 None
             }
         };
+        // `None` means "no bookmark data yet" (HTTP transport, or cache just
+        // cleared by Refresh); an empty server list arrives as `Some`. Keep the
+        // last good cache rather than blanking the tray.
         let Some(payload) = payload else {
+            if path.exists() {
+                return Ok(());
+            }
             return write_json(&path, &BookmarkState::default());
         };
         let state = bookmark_state_from_envelope(&payload);
@@ -826,6 +832,9 @@ mod tests {
         let mut cfg = AgentConfig::default();
         cfg.dlp_enabled = true;
         cfg.dlp_max_file_scan_size_mb = 10;
+        // Missing rule pack -> scanner not loaded -> degraded (empty path would
+        // load the embedded default rules).
+        cfg.dlp_rules_path = tray_dir.join("missing-rules.json").display().to_string();
         let mut runtime = AgentRuntime::new(cfg).expect("runtime");
         runtime.last_dlp_detection = Some((1_700_000_001, "id.nik".to_string()));
 
@@ -858,7 +867,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
 
-        let cfg = AgentConfig::default();
+        // Bookmarks are pushed over gRPC (HTTP has no bookmark cache), and the
+        // tray sync only touches the control plane when ZTNA is enabled.
+        let mut cfg = AgentConfig::default();
+        cfg.transport_mode = "grpc".to_string();
+        cfg.ztna_enabled = true;
         let mut runtime = AgentRuntime::new(cfg).expect("runtime");
         runtime
             .client
