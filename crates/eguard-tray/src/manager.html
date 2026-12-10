@@ -1,0 +1,442 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data:; script-src 'unsafe-inline';">
+<title>eGuard ZTNA Manager</title>
+<style>
+:root { font-family: Segoe UI, Arial, sans-serif; font-size:12px; color:#172033; background:#f5f7fb; }
+html, body { margin:0; height:100%; overflow:hidden; }
+body { display:flex; flex-direction:column; min-height:0; }
+header { display:none; }
+h1 { font-size:14px; margin:0; }
+main { padding:10px 12px 18px; flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; }
+.tabs { display:flex; align-items:center; gap:6px; margin-bottom:10px; }
+.tab-spacer { flex:1; }
+.tabbtn { border:1px solid #c9d3e2; background:white; padding:6px 10px; border-radius:6px; cursor:pointer; font-size:11px; }
+.tabbtn.active { background:#1769e0; border-color:#1769e0; color:white; }
+.tab { display:none; }
+.tab.active { display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
+.card { background:white; border:1px solid #dfe5ef; border-radius:8px; box-shadow:0 1px 2px rgba(16,33,63,.06); margin-bottom:8px; overflow:hidden; }
+.card h2 { font-size:12px; margin:0; padding:7px 10px; border-bottom:1px solid #edf1f7; background:#fbfcff; }
+.content { padding:8px 10px; }
+.status { display:inline-flex; align-items:center; gap:6px; padding:4px 8px; border-radius:999px; font-weight:600; }
+.status.connected { background:#e7f7ee; color:#08713b; }
+.status.not_connected { background:#eef2f7; color:#526070; }
+.status.waiting,.status.connecting { background:#fff7de; color:#946100; }
+.status.degraded,.status.error { background:#fdecec; color:#b42318; }
+.dot { width:9px; height:9px; border-radius:50%; background:currentColor; }
+table { width:100%; border-collapse:collapse; font-size:12px; }
+th,td { text-align:left; padding:6px 6px; border-bottom:1px solid #eef2f7; vertical-align:middle; }
+th { color:#526070; font-weight:600; background:#fbfcff; }
+tr.app-active { background:#eefaf2; }
+tr.app-pending { background:#fff8df; }
+tr.app-down { opacity:.62; }
+.badge { display:inline-block; border-radius:999px; padding:2px 7px; font-size:11px; font-weight:600; }
+.badge.active { background:#d9f3e3; color:#08713b; }
+.badge.pending { background:#fff0bd; color:#946100; }
+.badge.down { background:#eef2f7; color:#526070; }
+.badge.failed { background:#fdecec; color:#b42318; }
+button { border:1px solid #b9c6d8; background:#fff; color:#172033; border-radius:6px; padding:5px 9px; cursor:pointer; font-size:12px; }
+button:hover { background:#f2f6fb; }
+button.primary { background:#1769e0; color:white; border-color:#1769e0; }
+button.danger { color:#b42318; border-color:#f2b8b5; }
+button:disabled { opacity:.55; cursor:not-allowed; }
+.muted { color:#687588; }
+.errorbox { background:#fff2f2; color:#9b1c1c; border:1px solid #ffcaca; border-radius:8px; padding:10px 12px; margin-top:10px; }
+pre { white-space:pre-wrap; word-break:break-word; background:#0f172a; color:#dbeafe; border-radius:8px; padding:10px; max-height:220px; overflow:auto; font-size:11px; margin:0 0 14px 0; }
+.log-title { margin:12px 0 6px; font-weight:700; }
+#logbox { padding-bottom:28px; }
+#applications .card:last-child { flex:1; min-height:0; display:flex; flex-direction:column; margin-bottom:0; }
+.app-manager { display:grid; grid-template-columns:300px 1fr; flex:1; min-height:0; overflow:hidden; }
+.app-list { border-right:1px solid #dfe5ef; overflow-y:auto; overflow-x:hidden; background:#f8fafc; min-height:0; max-height:100%; overscroll-behavior:contain; padding-bottom:16px; }
+.app-list-item { padding:8px 10px; border-bottom:1px solid #e8eef6; cursor:pointer; }
+.app-list-item:hover { background:#eef5ff; }
+.app-list-item.selected { background:#dbeafe; box-shadow:inset 4px 0 #1769e0; }
+.app-list-item.active { background:#ecfdf3; }
+.app-list-item.pending { background:#fff8df; }
+.app-list-item.failed { background:#fff1f0; }
+.app-list-item.down { opacity:.62; }
+.app-detail { padding:12px; overflow:hidden; background:white; }
+.detail-title { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+.detail-title h2 { padding:0; border:0; background:transparent; font-size:17px; }
+.detail-grid { display:grid; grid-template-columns:130px 1fr; gap:6px 10px; margin-top:10px; }
+.detail-key { color:#687588; }
+.device-card { overflow:auto; }
+.device-grid { display:grid; grid-template-columns:180px minmax(0,1fr); gap:0; }
+.device-grid > div { padding:8px 10px; border-bottom:1px solid #eef2f7; }
+.device-grid .detail-key { background:#fbfcff; font-weight:600; }
+.device-section { padding:10px; border-top:1px solid #e6ebf3; }
+.device-section h3 { margin:0 0 8px; font-size:12px; }
+.posture-summary { padding:8px 10px; border-radius:6px; margin-bottom:8px; background:#eef2f7; }
+.check-pass { color:#08713b; font-weight:700; }
+.check-attention { color:#b42318; font-weight:700; }
+.uninstall-warning { background:#fff2f2; border:1px solid #ffcaca; border-radius:8px; padding:12px; color:#7f1d1d; }
+.uninstall-warning h3 { margin:0 0 7px; font-size:13px; }
+@media(max-width: 850px) { .app-manager { grid-template-columns:1fr; grid-template-rows:minmax(120px, min(42vh, 280px)) minmax(120px, 1fr); } .app-list { max-height:none; border-right:0; border-bottom:1px solid #dfe5ef; } }
+.tabbtn .dirty-dot { color:#f59e0b; margin-left:4px; }
+.app-list-pane { display:flex; flex-direction:column; min-height:0; border-right:1px solid #dfe5ef; background:#f8fafc; }
+.app-list-pane .app-list { border-right:0; flex:1; }
+.app-filter { padding:8px 10px; border-bottom:1px solid #e8eef6; display:flex; flex-direction:column; gap:6px; }
+.app-filter input { width:100%; box-sizing:border-box; }
+.chips { display:flex; gap:4px; flex-wrap:wrap; }
+.chip { border:1px solid #c9d3e2; background:white; border-radius:999px; padding:2px 9px; font-size:11px; cursor:pointer; }
+.chip.active { background:#1769e0; border-color:#1769e0; color:white; }
+.group-title { padding:6px 10px 4px; font-size:10px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:#687588; background:#f1f5f9; border-bottom:1px solid #e8eef6; }
+.app-row-head { display:flex; align-items:center; gap:6px; }
+.app-row-head b { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.star { border:0; background:transparent; padding:0 2px; font-size:15px; line-height:1; color:#9aa6b8; }
+.star:hover { background:transparent; color:#f59e0b; }
+.star.on { color:#f59e0b; }
+.app-list-item.denied { opacity:.55; }
+.badge.denied { background:#fdecec; color:#b42318; }
+.denied-note { margin-top:8px; padding:6px 8px; border-radius:6px; background:#fff2f2; color:#9b1c1c; }
+.connect-with { margin-top:10px; padding:10px; border:1px solid #dfe5ef; border-radius:8px; background:#fbfcff; display:grid; grid-template-columns:110px 1fr; gap:6px 10px; align-items:center; max-width:520px; }
+.connect-with .actions { grid-column:1 / span 2; display:flex; gap:8px; align-items:center; }
+input[type=text], input[type=password], input:not([type]), select { border:1px solid #b9c6d8; border-radius:6px; padding:4px 6px; font-size:12px; background:white; }
+.banner { display:flex; align-items:flex-start; gap:8px; border-radius:8px; padding:7px 10px; margin-bottom:8px; border:1px solid #bfdbfe; background:#eff6ff; color:#1e3a8a; }
+.banner.error { border-color:#ffcaca; background:#fff2f2; color:#9b1c1c; }
+.banner span { flex:1; word-break:break-word; }
+.banner button { padding:1px 7px; }
+.scroll { overflow:auto; flex:1; min-height:0; }
+.settings-actions { display:flex; align-items:center; gap:8px; padding:8px 10px; border-bottom:1px solid #edf1f7; background:#fbfcff; }
+.unsaved { color:#946100; font-weight:600; }
+.proto-block { padding:8px 10px; border-bottom:1px solid #eef2f7; }
+.proto-block h3 { margin:0 0 6px; font-size:12px; }
+.radio-row { display:flex; flex-wrap:wrap; gap:4px 14px; margin-bottom:6px; }
+.client-form { display:grid; grid-template-columns:90px 1fr; gap:5px 8px; align-items:center; margin-top:6px; padding:8px; border:1px dashed #c9d3e2; border-radius:6px; max-width:640px; }
+.client-form .actions { grid-column:1 / span 2; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.hint { font-size:11px; color:#687588; }
+.general-grid { display:grid; grid-template-columns:220px 1fr; gap:8px 10px; padding:8px 10px; align-items:center; }
+.check-fail { color:#b42318; font-weight:700; }
+.check-unknown { color:#946100; font-weight:700; }
+</style>
+</head>
+<body>
+<header></header>
+<main>
+  <div class="tabs">
+    <button class="tabbtn active" data-tab="applications" onclick="showTab('applications')">Applications</button>
+    <button class="tabbtn" data-tab="sessions" onclick="showTab('sessions')">Sessions<span id="sessionCount"></span></button>
+    <button class="tabbtn" data-tab="device" onclick="showTab('device')">This Device</button>
+    <button class="tabbtn" data-tab="settings" onclick="showTab('settings')">Settings<span id="settingsDirtyDot" class="dirty-dot"></span></button>
+    <button class="tabbtn" data-tab="diagnostic" onclick="showTab('diagnostic')">Diagnostic</button>
+    <button class="tabbtn" data-tab="logs" onclick="showTab('logs')">Logs</button>
+    <button class="tabbtn" data-tab="uninstall" onclick="showTab('uninstall')">Uninstall</button>
+    <span class="tab-spacer"></span>
+    <button class="tabbtn" onclick="send({type:'refresh'})">Refresh</button>
+  </div>
+  <div id="banner"></div>
+
+  <section id="applications" class="tab active">
+    <section class="card"><h2>Status</h2><div class="content" id="status">Loading ZTNA state...</div></section>
+    <section class="card"><h2>Applications</h2><div class="app-manager"><div class="app-list-pane"><div class="app-filter"><input id="appSearch" type="text" placeholder="Search name, ID or host" oninput="setSearch(this.value)"><div class="chips" id="chips"></div></div><div class="app-list" id="apps">Loading...</div></div><div class="app-detail" id="appdetail">Select an application...</div></div></section>
+  </section>
+
+  <section id="sessions" class="tab">
+    <section class="card device-card"><h2>Active Sessions</h2><div class="content" id="sessionlist">Loading...</div></section>
+  </section>
+
+  <section id="device" class="tab">
+    <section class="card device-card"><h2>This Device</h2><div id="deviceinfo">Loading...</div></section>
+  </section>
+
+  <section id="settings" class="tab">
+    <section class="card device-card" style="display:flex;flex-direction:column;flex:1;min-height:0;margin-bottom:0">
+      <div class="settings-actions"><button class="primary" id="settingsSave" onclick="saveSettings()">Save</button><button onclick="resetSettings()">Reset</button><span id="settingsStatus" class="muted"></span></div>
+      <div class="scroll" id="settingsbody">Loading...</div>
+    </section>
+  </section>
+
+  <section id="diagnostic" class="tab">
+    <section class="card"><h2>Diagnostic</h2><div class="content" id="diag">Loading...</div></section>
+  </section>
+  <section id="logs" class="tab">
+    <section class="card"><h2>Logs</h2><div class="content"><label><input id="logAutoRefresh" type="checkbox" checked> Auto refresh</label> <button onclick="copyLogs()">Copy logs</button></div><div class="content" id="logbox">Loading...</div></section>
+    <div style="height:24px"></div>
+  </section>
+
+  <section id="uninstall" class="tab">
+    <section class="card"><h2>Uninstall eGuard Agent</h2><div class="content"><div class="uninstall-warning"><h3>Protected removal</h3><div>Uninstalling removes eGuard protection from this device. Continue only if you are authorized to remove the endpoint agent.</div></div><p>Paste the one-time uninstall token sent by your administrator. It is validated and consumed by eGuard before removal begins.</p><label for="uninstallToken">One-time uninstall token</label><div style="display:flex;gap:8px;margin-top:5px"><input id="uninstallToken" type="password" autocomplete="off" placeholder="Paste token" style="flex:1;min-width:0"><button class="danger" onclick="uninstallWithToken()">Uninstall Agent</button></div><div id="uninstallMessage" class="muted" style="margin-top:8px"></div></div></section>
+  </section>
+  <div style="height:16px"></div>
+</main>
+<script>
+const optimistic = new Map();
+const retryUntil = new Map();
+const disconnecting = new Map();
+const PROTOS = ['ssh','rdp','vnc','web'];
+const PROTO_LABELS = {ssh:'SSH', rdp:'RDP', vnc:'VNC', web:'Web'};
+const BUILTINS = {ssh:['putty','openssh','html5'], rdp:['mstsc'], vnc:[], web:['system']};
+const LAUNCHER_LABELS = {auto:'Auto (recommended)', putty:'PuTTY', openssh:'OpenSSH (Windows)', html5:'Browser terminal (HTML5)', mstsc:'Remote Desktop (mstsc)', system:'System default browser'};
+const DEFAULT_ARGS = {ssh:'-ssh {user}@{host} -P {port}', rdp:'/v:{host}:{port}', vnc:'{host}::{port}', web:'{url}'};
+const LOG_LEVELS = ['error','warn','info','debug','trace'];
+let S = null;
+const ui = { search:'', chip:'all', cwOpen:null, cw:{launcher:'default', credential:'', remember:false}, draft:null, baseline:'', editing:null, saving:false, dismissed:'', settingsRendered:'' };
+function $(id){ return document.getElementById(id); }
+function esc(v){ return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function clone(v){ return JSON.parse(JSON.stringify(v)); }
+function send(msg){ if(msg.type==='open_app') optimistic.set(msg.app_id, Date.now()); window.ipc.postMessage(JSON.stringify(msg)); }
+function connectApp(id){ send({type:'open_app', app_id:id}); }
+function copyLogs(){ const text = Array.from(document.querySelectorAll('#logbox pre')).map(p => p.innerText).join('\n\n'); navigator.clipboard.writeText(text).catch(() => {}); }
+function retryApp(id){ const now=Date.now(); const until=retryUntil.get(id)||0; if(now < until) return; optimistic.delete(id); retryUntil.set(id, now + 10000); send({type:'retry_app', app_id:id}); }
+function disconnectSession(id){ disconnecting.set(id, Date.now()); render(); send({type:'disconnect', session_id:id}); }
+function acknowledgeDlp(detectedAt){ send({type:'acknowledge_dlp', detected_at_unix:detectedAt}); }
+function uninstallWithToken(){ const token=$('uninstallToken').value.trim(); if(!token){ $('uninstallMessage').textContent='Enter the one-time token from your administrator.'; return; } if(!confirm('Uninstall eGuard Agent from this device? The token will be consumed and this cannot be undone.')) return; $('uninstallMessage').textContent='Requesting Administrator approval…'; send({type:'uninstall_with_token', token}); }
+function age(s){ return s == null ? 'n/a' : (s < 60 ? s + 's ago' : Math.round(s/60) + 'm ago'); }
+function table(rows, empty){ return rows.length ? '<table>'+rows.join('')+'</table>' : '<div class="muted">'+empty+'</div>'; }
+function fmtBytes(n){ n = Number(n||0); const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024 && i<u.length-1){ n/=1024; i++; } return (i ? n.toFixed(1) : String(n))+' '+u[i]; }
+function fmtDuration(sec){ if(sec == null || !isFinite(sec)) return '-'; sec=Math.max(0, Math.floor(sec)); const h=Math.floor(sec/3600), m=Math.floor(sec%3600/60), s=sec%60; const p=v=>String(v).padStart(2,'0'); return h ? h+'h '+p(m)+'m' : (m ? m+'m '+p(s)+'s' : s+'s'); }
+function focusInside(id){ const a=document.activeElement, el=$(id); return !!(a && el && el.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)); }
+function showTab(id){ if(!$(id)) id='applications'; document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active', x.id===id)); document.querySelectorAll('.tabbtn[data-tab]').forEach(x=>x.classList.toggle('active', x.dataset.tab===id)); if(id==='settings') renderSettings(true); }
+function selectApp(id){ if(window.__selectedAppId !== id) ui.cwOpen=null; window.__selectedAppId=id; render(); }
+function launcherLabel(proto, value){ value=String(value||'auto'); if(value.startsWith('custom:')){ const c=(((S.preferences||{}).clients||{})[proto]||{custom:[]}).custom.find(x=>'custom:'+x.id===value); return c ? c.name+' (custom)' : value; } return LAUNCHER_LABELS[value] || value; }
+function credLabel(c){ return c.label || c.username || ('Account #'+c.id); }
+function appMatches(b, q, chip){ if(chip!=='all' && b.protocol!==chip) return false; q=String(q||'').trim().toLowerCase(); if(!q) return true; return [b.name,b.app_id,b.target_host].some(v => String(v||'').toLowerCase().includes(q)); }
+function setSearch(v){ ui.search=v; renderApps(); }
+function setChip(v){ ui.chip=v; renderChips(); renderApps(); }
+function toggleFavorite(ev, id){ ev.stopPropagation(); const b=(S.bookmarks||[]).find(x=>x.app_id===id); const fav=!(b && b.favorite); if(b) b.favorite=fav; send({type:'set_favorite', app_id:id, favorite:fav}); renderApps(); }
+function statusTextFor(b, sess, pending){
+  const opt = optimistic.get(b.app_id);
+  if(sess){ optimistic.delete(b.app_id); return ['active','Active']; }
+  if(b.denied) return ['denied','Denied'];
+  if(pending){
+    const ps = String(pending.status||'').toLowerCase();
+    if(ps === 'waiting_for_approval') return ['pending','Pending approval'];
+    if(ps === 'connecting' || ps === 'connecting_bastion') return ['pending','Connecting'];
+    return ['failed', pending.message || 'Failed'];
+  }
+  if(opt && Date.now() - opt < 15000){ return ['pending','Queued']; }
+  if(opt) optimistic.delete(b.app_id);
+  if(String(b.health_status||'').toLowerCase()==='down') return ['down','Down'];
+  return ['','Ready'];
+}
+function openConnectWith(id){
+  if(ui.cwOpen===id){ ui.cwOpen=null; render(); return; }
+  const b=(S.bookmarks||[]).find(x=>x.app_id===id); if(!b) return;
+  const remembered=((S.preferences||{}).per_app||{})[id]||{};
+  const cred = remembered.credential_id ?? b.default_credential_id ?? ((b.credentials||[])[0]||{}).id;
+  ui.cw={launcher: remembered.launcher || 'default', credential: cred==null ? '' : String(cred), remember:false};
+  ui.cwOpen=id; render();
+}
+function connectWith(id){
+  const cred = ui.cw.credential==='' ? null : Number(ui.cw.credential);
+  optimistic.set(id, Date.now());
+  send({type:'connect_with', app_id:id, launcher:ui.cw.launcher, credential_id:cred, remember:!!ui.cw.remember});
+  ui.cwOpen=null; render();
+}
+function options(list, selected){ return list.map(o=>'<option value="'+esc(o[0])+'"'+(String(o[0])===String(selected)?' selected':'')+'>'+esc(o[1])+'</option>').join(''); }
+function connectWithPanel(b){
+  const proto=b.protocol; const clients=(((S.preferences||{}).clients||{})[proto])||{custom:[]};
+  let launchers=[['default','Default ('+launcherLabel(proto,b.launcher)+')']];
+  if(BUILTINS[proto]) launchers=launchers.concat(['auto'].concat(BUILTINS[proto]).map(v=>[v, LAUNCHER_LABELS[v]||v]));
+  launchers=launchers.concat((clients.custom||[]).map(c=>['custom:'+c.id, c.name+' (custom)']));
+  const creds=b.credentials||[];
+  const credOpts=(creds.length ? creds.map(c=>[String(c.id), credLabel(c)+(c.username && c.label?' · '+c.username:'')+(c.id===b.default_credential_id?' (default)':'')]) : [['','Default account']]).concat([['0','Manual (enter credentials yourself)']]);
+  return '<div class="connect-with" id="cwpanel">'+
+    '<label for="cwLauncher">Client</label><select id="cwLauncher" onchange="ui.cw.launcher=this.value">'+options(launchers, ui.cw.launcher)+'</select>'+
+    '<label for="cwCred">Account</label><select id="cwCred" onchange="ui.cw.credential=this.value">'+options(credOpts, ui.cw.credential)+'</select>'+
+    '<div class="actions"><label><input type="checkbox" id="cwRemember" '+(ui.cw.remember?'checked ':'')+'onchange="ui.cw.remember=this.checked"> Remember for this app</label><span class="tab-spacer"></span>'+
+    '<button onclick="openConnectWith(this.dataset.appid)" data-appid="'+esc(b.app_id)+'">Cancel</button><button class="primary" onclick="connectWith(this.dataset.appid)" data-appid="'+esc(b.app_id)+'">Connect</button></div></div>';
+}
+function renderDetail(b, sess, pending, st){
+  const retryLeft = Math.max(0, Math.ceil(((retryUntil.get(b.app_id)||0) - Date.now()) / 1000));
+  const busy = st[0]==='pending';
+  const denied = !!b.denied;
+  let action;
+  if(sess) action = disconnecting.has(sess.session_id) ? '<button disabled>Disconnecting…</button>' : '<button class="danger" onclick="disconnectSession(this.dataset.session)" data-session="'+esc(sess.session_id)+'">Disconnect</button>';
+  else if(pending && !denied) action = '<button '+(retryLeft>0?'disabled ':'')+'onclick="retryApp(this.dataset.appid)" data-appid="'+esc(b.app_id)+'">'+(retryLeft>0?'Retry in '+retryLeft+'s':'Retry')+'</button>';
+  else action = '<button class="primary" '+(busy||denied?'disabled ':'')+(denied?'title="'+esc(b.policy_reason||'Denied by policy')+'" ':'')+'onclick="connectApp(this.dataset.appid)" data-appid="'+esc(b.app_id)+'">'+(busy?'Queued':'Connect')+'</button>';
+  if(!sess) action += ' <button '+(busy||denied?'disabled ':'')+'onclick="openConnectWith(this.dataset.appid)" data-appid="'+esc(b.app_id)+'">Connect with…</button>';
+  const remembered=((S.preferences||{}).per_app||{})[b.app_id];
+  return '<div class="detail-title"><h2>'+esc(b.name)+'</h2><span class="badge '+esc(st[0])+'">'+esc(st[1])+'</span></div>'+
+    '<div>'+action+'</div>'+
+    (denied?'<div class="denied-note"><b>Access denied by policy.</b> '+esc(b.policy_reason||'Contact your administrator.')+'</div>':'')+
+    (ui.cwOpen===b.app_id && !sess && !denied ? connectWithPanel(b) : '')+
+    '<div class="detail-grid">'+
+    '<div class="detail-key">Application ID</div><div>'+esc(b.app_id)+'</div>'+
+    '<div class="detail-key">Type</div><div>'+esc(b.app_type)+'</div>'+
+    '<div class="detail-key">Health</div><div>'+esc(b.health_status)+'</div>'+
+    '<div class="detail-key">Target</div><div>'+esc(b.target_host||'')+':'+esc(b.target_port||'')+'</div>'+
+    '<div class="detail-key">Client</div><div>'+esc(launcherLabel(b.protocol, b.launcher))+(remembered?' <span class="muted">(remembered for this app)</span>':'')+'</div>'+
+    ((b.credentials||[]).length?'<div class="detail-key">Accounts</div><div>'+(b.credentials||[]).map(c=>esc(credLabel(c))).join(', ')+'</div>':'')+
+    '<div class="detail-key">Description</div><div>'+esc(b.description||'-')+'</div>'+
+    (pending?'<div class="detail-key">Last request</div><div><span class="badge '+(st[0]==='failed'?'failed':'pending')+'">'+esc(pending.status)+'</span> · '+esc(pending.message)+'<br><span class="muted">'+(st[0]==='failed'?'The request ended. Retry starts a new request.':'Use Retry if backend approval is stuck.')+'</span></div>':'')+
+    (sess?'<div class="detail-key">Session</div><div>'+esc(sess.session_id)+'<br>'+esc(sess.transport)+' · '+esc(sess.status)+' · '+fmtDuration(sess.started_at ? Date.now()/1000 - sess.started_at : null)+'<br>RX '+fmtBytes(sess.bytes_rx)+' / TX '+fmtBytes(sess.bytes_tx)+'</div>':'')+
+    '</div>';
+}
+function renderChips(){ $('chips').innerHTML=[['all','All']].concat(PROTOS.map(p=>[p,PROTO_LABELS[p]])).map(c=>'<button class="chip'+(ui.chip===c[0]?' active':'')+'" onclick="setChip(\''+c[0]+'\')">'+c[1]+'</button>').join(''); }
+function renderApps(){
+  if(!S) return;
+  const all = S.bookmarks||[];
+  const pendingByApp = new Map((S.pending_requests||[]).map(r => [r.app_id, r]));
+  const sessionByApp = new Map((S.sessions||[]).map(x => [x.app_id, x]));
+  const list = all.filter(b => appMatches(b, ui.search, ui.chip));
+  if(!list.some(b => b.app_id === window.__selectedAppId) && list.length) window.__selectedAppId = list[0].app_id;
+  let group = '';
+  $('apps').innerHTML = list.map(b => {
+    const g = b.favorite ? 'Favorites' : (b.last_launched_at_unix ? 'Recent' : 'All applications');
+    const head = g!==group ? '<div class="group-title">'+g+'</div>' : ''; group = g;
+    const st = statusTextFor(b, sessionByApp.get(b.app_id), pendingByApp.get(b.app_id));
+    const cls = (b.app_id===window.__selectedAppId?' selected':'') + (st[0] ? ' '+st[0] : '');
+    return head+'<div class="app-list-item'+cls+'" data-appid="'+esc(b.app_id)+'" onclick="selectApp(this.dataset.appid)"'+(b.denied?' title="'+esc(b.policy_reason||'Denied by policy')+'"':'')+'><div class="app-row-head"><b>'+esc(b.name)+'</b><button class="star'+(b.favorite?' on':'')+'" title="'+(b.favorite?'Remove from favorites':'Add to favorites')+'" data-appid="'+esc(b.app_id)+'" onclick="toggleFavorite(event, this.dataset.appid)">'+(b.favorite?'★':'☆')+'</button></div><div class="muted">'+esc(b.app_type)+' · '+esc(b.target_host||'')+':'+esc(b.target_port||'')+'</div><div style="margin-top:6px"><span class="badge '+esc(st[0])+'">'+esc(st[1])+'</span></div></div>';
+  }).join('') || '<div class="content muted">'+(all.length?'No applications match the filter.':'No applications.')+'</div>';
+  if(focusInside('cwpanel')) return;
+  const b = list.find(x => x.app_id === window.__selectedAppId);
+  if(!b){ $('appdetail').innerHTML = '<div class="muted">No application selected.</div>'; return; }
+  const pending = pendingByApp.get(b.app_id); const sess = sessionByApp.get(b.app_id);
+  $('appdetail').innerHTML = renderDetail(b, sess, pending, statusTextFor(b, sess, pending));
+}
+function renderSessions(){
+  const sessions=S.sessions||[]; const now=Date.now()/1000;
+  $('sessionCount').textContent = sessions.length ? ' ('+sessions.length+')' : '';
+  const rows = sessions.map(x => '<tr class="app-active"><td><b>'+esc(x.app_name||x.app_id)+'</b><div class="muted">'+esc(x.session_id)+'</div></td><td>'+esc(x.transport||'-')+'</td><td>'+esc(x.status||'-')+'</td><td>'+fmtDuration(x.started_at ? now - x.started_at : null)+'</td><td>'+fmtBytes(x.bytes_rx)+'</td><td>'+fmtBytes(x.bytes_tx)+'</td><td>'+(disconnecting.has(x.session_id) ? '<button disabled>Disconnecting…</button>' : '<button class="danger" data-session="'+esc(x.session_id)+'" onclick="disconnectSession(this.dataset.session)">Disconnect</button>')+'</td></tr>');
+  $('sessionlist').innerHTML = rows.length ? '<table><tr><th>Application</th><th>Transport</th><th>Status</th><th>Duration</th><th>RX</th><th>TX</th><th></th></tr>'+rows.join('')+'</table>'+(rows.length>1?'<div style="margin-top:8px"><button class="danger" onclick="sessions_disconnect_all()">Disconnect all</button></div>':'') : '<div class="muted">No active sessions.</div>';
+}
+function sessions_disconnect_all(){ if(!confirm('Disconnect all sessions?')) return; (S.sessions||[]).forEach(x=>disconnecting.set(x.session_id, Date.now())); render(); send({type:'disconnect_all'}); }
+function checkCell(v){ return v==null ? '<span class="check-unknown">UNKNOWN</span>' : (v ? '<span class="check-pass">OK</span>' : '<span class="check-fail">FAIL</span>'); }
+function actionMessage(kind){ const a=S.last_action; return a && a.kind===kind ? a : null; }
+function connectivitySection(){
+  const t=S.connection_test; const running=!!(t && t.running); const exp=actionMessage('export_logs');
+  let out='<div class="device-section"><h3>Connectivity</h3><div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap"><button class="primary" '+(running?'disabled ':'')+'onclick="send({type:\'test_connection\'})">'+(running?'Testing…':'Test connection')+'</button><button onclick="send({type:\'export_logs\'})">Export logs</button>'+(exp?'<span class="'+(exp.ok?'muted':'check-attention')+'">'+esc(exp.message)+'</span>':'')+'</div>';
+  if(t && !running){
+    out += table([['Controller',t.controller_ok],['Gateway',t.gateway_ok],['DNS',t.dns_ok]].map(r=>'<tr><td><b>'+r[0]+'</b></td><td>'+checkCell(r[1])+'</td><td>'+(t.details||[]).filter(d=>d.name===r[0]).map(d=>esc(d.detail)).join('<br>')+'</td></tr>'),'')+
+      '<div class="muted" style="margin-top:6px">Finished '+(t.finished_at_unix?new Date(t.finished_at_unix*1000).toLocaleString():'')+' in '+Number(t.duration_ms||0)+' ms. Each probe is limited to 3 s.</div>';
+  } else if(!t) out += '<div class="muted">Checks the management server, the WireGuard gateway handshake and DNS for application hosts.</div>';
+  return out+'</div>';
+}
+function renderDevice(){
+  const s=S; const d=s.device||{};
+  const deviceRows=[['Computer name',d.hostname],['Signed-in user',d.signed_in_user],['Operating system',d.operating_system],['Architecture',d.architecture],['Agent ID',d.agent_id],['Agent mode',d.agent_mode],['Agent service',d.agent_service],['Management server',d.server_address],['Agent binary',d.agent_binary_path],['Agent binary modified',d.agent_binary_modified ? new Date(Number(d.agent_binary_modified)*1000).toLocaleString() : 'Unknown'],['Agent configuration',d.agent_config_path],['ZTNA Manager version',d.tray_version],['Tray process ID',d.tray_process_id]];
+  const postureRows=(d.posture_checks||[]).map(c=>'<tr><td><b>'+esc(c.name)+'</b></td><td class="check-'+esc(c.status)+'">'+(c.status==='pass'?'PASS':'ATTENTION')+'</td><td>'+esc(c.detail)+'</td></tr>');
+  const dlp=s.dlp||{};
+  const dlpStatus=String(dlp.status||'disabled').toLowerCase();
+  const lastDetection=dlp.last_detection_unix ? new Date(Number(dlp.last_detection_unix)*1000).toLocaleString() : 'None';
+  const dlpRows=[['Status',dlpStatus],['Scanner enabled',dlp.enabled?'Yes':'No'],['Scanner loaded',dlp.scanner_loaded?'Yes':'No'],['Max file scan size',String(dlp.max_file_scan_size_mb||0)+' MB'],['Last detection',lastDetection],['Last rule',dlp.last_rule_id||'None']];
+  const acknowledge = dlp.last_detection_unix && !s.dlp_acknowledged ? '<div class="errorbox"><b>DLP alert detected</b><br><span class="muted">Rule '+esc(dlp.last_rule_id||'unknown')+' · '+esc(lastDetection)+'</span><br><button onclick="acknowledgeDlp('+Number(dlp.last_detection_unix)+')">Acknowledge local alert</button></div>' : '';
+  $('deviceinfo').innerHTML='<div class="device-grid">'+deviceRows.map(r=>'<div class="detail-key">'+esc(r[0])+'</div><div>'+esc(r[1]||'Unknown')+'</div>').join('')+'</div>'+connectivitySection()+'<div class="device-section"><h3>Data Loss Prevention</h3><div class="posture-summary">Status is local only; document content and evidence stay on the endpoint.</div>'+table(dlpRows.map(r=>'<tr><td><b>'+esc(r[0])+'</b></td><td>'+esc(r[1])+'</td></tr>'),'DLP state unavailable.')+acknowledge+'</div><div class="device-section"><h3>Agent Posture</h3><div class="posture-summary">'+esc(d.posture_summary||'Local posture unavailable')+'</div>'+table(postureRows,'No local posture checks available.')+'<div class="muted" style="margin-top:8px">These are local health checks, not a server compliance attestation.</div></div>';
+}
+// ---- Settings ----
+function settingsKey(p){ p=p||{}; return JSON.stringify({clients:p.clients, general:p.general}); }
+function isDirty(){ return !!(ui.draft && S && S.preferences && settingsKey(ui.draft) !== settingsKey(S.preferences)); }
+function syncDraft(){
+  if(!S || !S.preferences) return false;
+  const key=settingsKey(S.preferences);
+  if(!ui.draft || (settingsKey(ui.draft)===ui.baseline && key!==ui.baseline)){ ui.draft=clone(S.preferences); ui.baseline=key; return true; }
+  if(settingsKey(ui.draft)===key) ui.baseline=key;
+  return false;
+}
+function protoClients(proto){ const c=ui.draft.clients=ui.draft.clients||{}; c[proto]=c[proto]||{default:'auto', custom:[]}; c[proto].custom=c[proto].custom||[]; return c[proto]; }
+function savedCustom(proto, id){ return ((((S.preferences||{}).clients||{})[proto]||{}).custom||[]).some(x=>x.id===id); }
+function setDefaultClient(proto, value){ protoClients(proto).default=value; renderSettings(true); }
+function setGeneral(key, value){ ui.draft.general=ui.draft.general||{}; ui.draft.general[key]=value; renderSettings(true); }
+function testClient(proto, launcher){ send({type:'test_client', proto, launcher}); }
+function detectClients(){ send({type:'detect_clients'}); }
+function editClient(proto, idx){ const c=idx>=0 ? protoClients(proto).custom[idx] : {name:'', path:'', args:DEFAULT_ARGS[proto]}; ui.editing={proto, idx, name:c.name, path:c.path, args:c.args}; renderSettings(true); }
+function cancelEdit(){ ui.editing=null; renderSettings(true); }
+function pickDetected(value){ const d=(S.detected_clients||[])[Number(value)]; if(!d || !ui.editing) return; ui.editing.name=ui.editing.name||d.name; ui.editing.path=d.path; renderSettings(true); }
+function slug(name, taken){ let base=String(name).toLowerCase().replace(/[^a-z0-9._-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,48)||'client'; let id=base, n=2; while(taken.includes(id)) id=base+'-'+(n++); return id; }
+function applyEdit(){
+  const e=ui.editing; if(!e) return;
+  const name=e.name.trim(), path=e.path.trim();
+  if(!name || !path){ $('editError').textContent='Name and executable path are required.'; return; }
+  const c=protoClients(e.proto);
+  if(e.idx>=0) Object.assign(c.custom[e.idx], {name, path, args:e.args});
+  else c.custom.push({id:slug(name, c.custom.map(x=>x.id)), name, path, args:e.args});
+  ui.editing=null; renderSettings(true);
+}
+function removeClient(proto, idx){ const c=protoClients(proto); const removed=c.custom[idx]; if(!removed || !confirm('Remove '+removed.name+'?')) return; c.custom.splice(idx,1); if(c.default==='custom:'+removed.id) c.default='auto'; renderSettings(true); }
+function saveSettings(){ if(!isDirty() || !S) return; const prefs=Object.assign({}, S.preferences, {clients:ui.draft.clients, general:ui.draft.general}); ui.saving=true; updateDirty(); send({type:'save_preferences', preferences:prefs}); }
+function resetSettings(){ if(!S) return; ui.draft=clone(S.preferences); ui.baseline=settingsKey(S.preferences); ui.editing=null; renderSettings(true); }
+function updateDirty(){
+  const dirty=isDirty();
+  $('settingsDirtyDot').textContent = dirty ? ' ●' : '';
+  $('settingsSave').disabled = !dirty || ui.saving;
+  const st=$('settingsStatus');
+  if(ui.saving){ st.className='muted'; st.textContent='Saving…'; }
+  else if(dirty){ st.className='unsaved'; st.textContent='Unsaved changes'; }
+  else { st.className='muted'; st.textContent='All changes saved.'; }
+}
+function editForm(proto){
+  const e=ui.editing; const detected=(S.detected_clients||[]).map((d,i)=>[i,d]).filter(x=>x[1].proto===proto);
+  return '<div class="client-form">'+
+    '<label>Name</label><input type="text" value="'+esc(e.name)+'" oninput="ui.editing.name=this.value" placeholder="e.g. MobaXterm">'+
+    '<label>Executable</label><div style="display:flex;gap:6px"><input type="text" style="flex:1" value="'+esc(e.path)+'" oninput="ui.editing.path=this.value" placeholder="C:\\Program Files\\...\\client.exe"><button onclick="detectClients()">Detect installed clients</button></div>'+
+    (detected.length?'<label>Detected</label><select onchange="pickDetected(this.value)"><option value="">Choose a detected client…</option>'+detected.map(x=>'<option value="'+x[0]+'">'+esc(x[1].name)+' — '+esc(x[1].path)+'</option>').join('')+'</select>':'')+
+    '<label>Arguments</label><input type="text" value="'+esc(e.args)+'" oninput="ui.editing.args=this.value">'+
+    '<span></span><span class="hint">Placeholders: {host} {port} {user} {url} {app_id} {session_id} {password_file}. Each space-separated token is one argument; never put passwords here.</span>'+
+    '<div class="actions"><button class="primary" onclick="applyEdit()">'+(e.idx>=0?'Update':'Add')+'</button><button onclick="cancelEdit()">Cancel</button><span id="editError" class="check-attention"></span></div></div>';
+}
+function protoBlock(proto){
+  const c=protoClients(proto); const dirty=isDirty();
+  const detected=(S.detected_clients||[]).filter(d=>d.proto===proto);
+  const choices=['auto'].concat(BUILTINS[proto]).map(v=>[v, LAUNCHER_LABELS[v]||v, detected.some(d=>d.id===v)]).concat(c.custom.map(x=>['custom:'+x.id, x.name+' (custom)', false]));
+  const radios=choices.map(o=>'<label><input type="radio" name="def-'+proto+'" value="'+esc(o[0])+'" '+(c.default===o[0]?'checked ':'')+'onchange="setDefaultClient(\''+proto+'\', this.value)"> '+esc(o[1])+(o[2]?' <span class="hint">(detected)</span>':'')+'</label>').join('');
+  const testTitle = dirty ? 'Save changes before testing' : 'Start the selected client';
+  const rows=c.custom.map((x,i)=>'<tr><td><b>'+esc(x.name)+'</b></td><td>'+esc(x.path)+'</td><td><code>'+esc(x.args)+'</code></td><td style="white-space:nowrap"><button onclick="editClient(\''+proto+'\','+i+')">Edit</button> <button class="danger" onclick="removeClient(\''+proto+'\','+i+')">Remove</button> <button '+(dirty||!savedCustom(proto,x.id)?'disabled ':'')+'title="'+testTitle+'" data-launcher="custom:'+esc(x.id)+'" onclick="testClient(\''+proto+'\', this.dataset.launcher)">Test launch</button></td></tr>');
+  return '<div class="proto-block"><h3>'+PROTO_LABELS[proto]+'</h3><div class="radio-row">'+radios+'</div>'+
+    (rows.length?'<table><tr><th>Name</th><th>Executable</th><th>Arguments</th><th></th></tr>'+rows.join('')+'</table>':'<div class="hint">No custom clients.</div>')+
+    '<div style="display:flex;gap:8px;margin-top:6px"><button onclick="editClient(\''+proto+'\',-1)">Add custom client</button><button '+(dirty?'disabled ':'')+'title="'+testTitle+'" onclick="testClient(\''+proto+'\', protoClients(\''+proto+'\').default)">Test launch</button></div>'+
+    (ui.editing && ui.editing.proto===proto ? editForm(proto) : '')+'</div>';
+}
+function renderSettings(force){
+  if(!S || !ui.draft){ $('settingsbody').innerHTML='Loading...'; return; }
+  const key=JSON.stringify([S.detected_clients, settingsKey(S.preferences)]);
+  if(!force && (key===ui.settingsRendered || focusInside('settingsbody'))){ updateDirty(); return; }
+  ui.settingsRendered=key;
+  const g=ui.draft.general||{};
+  const test=actionMessage('test_client'), det=actionMessage('detect_clients');
+  const msg=[test,det].filter(Boolean).sort((a,b)=>b.at_unix-a.at_unix)[0];
+  const checkbox=(k,label,hint)=>'<label for="g-'+k+'">'+label+'</label><div><input type="checkbox" id="g-'+k+'" '+(g[k]?'checked ':'')+'onchange="setGeneral(\''+k+'\', this.checked)">'+(hint?' <span class="hint">'+hint+'</span>':'')+'</div>';
+  $('settingsbody').innerHTML='<section><h2 style="font-size:12px;margin:0;padding:7px 10px;background:#fbfcff;border-bottom:1px solid #edf1f7">Clients</h2>'+
+    '<div class="content"><span class="hint">Default client per protocol. Auto picks the best installed client. Per-application choices from “Connect with…” override these.</span> <button onclick="detectClients()">Detect installed clients</button>'+(msg?' <span class="'+(msg.ok?'muted':'check-attention')+'">'+esc(msg.message)+'</span>':'')+'</div>'+
+    PROTOS.map(protoBlock).join('')+'</section>'+
+    '<section><h2 style="font-size:12px;margin:0;padding:7px 10px;background:#fbfcff;border-bottom:1px solid #edf1f7;border-top:1px solid #edf1f7">General</h2><div class="general-grid">'+
+    checkbox('autostart','Start eGuard tray at sign-in','Updates the Windows startup entry.')+
+    checkbox('toast','Show desktop notifications','Session granted, denied, pending approval and gateway issues.')+
+    checkbox('open_manager_on_start','Open this window when the tray starts','')+
+    '<label for="g-log">Log level</label><div><select id="g-log" onchange="setGeneral(\'log_level\', this.value)">'+options(LOG_LEVELS.map(l=>[l,l]), g.log_level||'info')+'</select> <span class="hint">Applies after the tray restarts.</span></div>'+
+    '</div></section>';
+  updateDirty();
+}
+// ---- Banner, status, diagnostics ----
+function dismissBanner(){ const a=S && S.last_action; if(a) ui.dismissed=a.kind+':'+a.at_unix; renderBanner(); }
+function renderBanner(){
+  const a=S && S.last_action; const el=$('banner');
+  const hidden = !a || ui.dismissed===a.kind+':'+a.at_unix || (a.ok && Date.now()/1000 - a.at_unix > 15) || ['test_client','detect_clients','export_logs','test_connection'].includes(a.kind) && a.ok;
+  el.innerHTML = hidden ? '' : '<div class="banner'+(a.ok?'':' error')+'"><span>'+esc(a.message)+'</span><button title="Dismiss" onclick="dismissBanner()">×</button></div>';
+}
+function renderStatus(){
+  const s=S;
+  $('status').innerHTML = '<span class="status '+esc(s.status)+'"><span class="dot"></span>'+esc(s.status_label)+'</span>'+
+    '<div class="muted" style="margin-top:8px">Command queue: '+s.command_queue_depth+' · Last refresh: '+new Date(s.loaded_at_unix*1000).toLocaleString()+'</div>'+
+    (s.errors && s.errors.length ? '<div class="errorbox">'+s.errors.map(esc).join('<br>')+'</div>' : '');
+}
+function renderDiagAndLogs(){
+  const s=S;
+  $('diag').innerHTML = '<h3>Launch Requests</h3>' + table((s.pending_requests||[]).map(r => '<tr class="'+((String(r.status).toLowerCase()==='launch_failed')?'':'app-pending')+'"><td><b>'+esc(r.app_id)+'</b><div class="muted">'+esc(r.target)+'</div></td><td>'+esc(r.status)+'</td><td>'+esc(r.message)+'</td></tr>'), 'No launch requests.') + '<h3>State Files</h3>' + table((s.diagnostics||[]).map(d => '<tr><td><b>'+esc(d.name)+'</b><div class="muted">'+esc(d.path)+'</div></td><td>'+ (d.ok ? 'OK' : 'Missing/Error') +'</td><td>'+age(d.age_seconds)+'</td><td>'+esc(d.detail)+'</td></tr>'), 'No diagnostics.');
+  const oldLogScroll = Array.from(document.querySelectorAll('#logbox pre')).map(p => p.scrollTop);
+  $('logbox').innerHTML = (s.logs||[]).map((l,i) => '<div class="log-title">'+esc(l.name)+' <span class="muted">'+esc(l.path)+'</span></div><pre data-logidx="'+i+'">'+esc(l.content)+'</pre>').join('');
+  Array.from(document.querySelectorAll('#logbox pre')).forEach((p,i) => { if(oldLogScroll[i] != null) p.scrollTop = oldLogScroll[i]; });
+}
+function render(){
+  if(!S){ $('status').innerHTML='<div class="errorbox">Failed to load state.</div>'; return; }
+  renderBanner(); renderStatus(); renderApps(); renderSessions(); renderDevice();
+}
+window.__EGUARD_SET_STATE = function(s){
+  if(!s){ S=null; render(); return; }
+  S = s; window.__lastState = s; ui.saving = false;
+  const live = new Set((s.sessions||[]).map(x=>x.session_id));
+  disconnecting.forEach((at,id) => { if(!live.has(id) || Date.now()-at > 10000) disconnecting.delete(id); });
+  const changed = syncDraft();
+  render(); renderDiagAndLogs(); renderSettings(changed);
+};
+renderChips();
+showTab(window.__EGUARD_INITIAL_TAB || 'applications');
+window.__EGUARD_SET_STATE(null);
+setInterval(() => { const auto = $('logAutoRefresh'); if(!auto || auto.checked || $('logs').classList.contains('active') === false) send({type:'refresh'}); }, 3000);
+setInterval(() => { if(S) render(); }, 1000);
+send({type:'refresh'});
+</script>
+</body>
+</html>

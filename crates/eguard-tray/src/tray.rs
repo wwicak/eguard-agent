@@ -50,6 +50,15 @@ pub fn run_windows_tray() -> Result<()> {
     let mut tray_icon = None;
     let mut state = TrayUiState::new()?;
 
+    let open_manager_on_start = TrayPreferences::load_default()
+        .map(|prefs| prefs.general.open_manager_on_start)
+        .unwrap_or(false);
+    if open_manager_on_start {
+        if let Err(err) = open_manager_window(None) {
+            error!(error = %err, "open manager on start failed");
+        }
+    }
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(5));
 
@@ -147,6 +156,7 @@ enum MenuAction {
     DisconnectAll,
     Refresh,
     OpenManager,
+    OpenSettings,
     OpenTrayLog,
     OpenAgentLog,
     OpenLogFolder,
@@ -170,6 +180,7 @@ impl MenuAction {
             MenuAction::DisconnectAll => "action-disconnect-all".to_string(),
             MenuAction::Refresh => "action-refresh".to_string(),
             MenuAction::OpenManager => "action-open-manager".to_string(),
+            MenuAction::OpenSettings => "action-open-settings".to_string(),
             MenuAction::OpenTrayLog => "action-open-tray-log".to_string(),
             MenuAction::OpenAgentLog => "action-open-agent-log".to_string(),
             MenuAction::OpenLogFolder => "action-open-log-folder".to_string(),
@@ -256,6 +267,11 @@ fn build_menu() -> Result<(Menu, Vec<MenuAction>)> {
     let manager_item = MenuItem::with_id(manager_action.id(), "Manage ZTNA...", true, None);
     actions.push(manager_action);
     menu.append(&manager_item)?;
+
+    let settings_action = MenuAction::OpenSettings;
+    let settings_item = MenuItem::with_id(settings_action.id(), "Settings…", true, None);
+    actions.push(settings_action);
+    menu.append(&settings_item)?;
 
     menu.append(&PredefinedMenuItem::separator())?;
 
@@ -759,7 +775,10 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
             queue_command(TrayCommand::Refresh)?;
         }
         MenuAction::OpenManager => {
-            open_manager_window()?;
+            open_manager_window(None)?;
+        }
+        MenuAction::OpenSettings => {
+            open_manager_window(Some("settings"))?;
         }
         MenuAction::OpenTrayLog => {
             open_local_path(&tray_log_path())?;
@@ -781,13 +800,15 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
 fn spawn_launch(app_id: String, launcher: Option<String>, temp_token: Option<String>) {
     let thread_name = format!("ztna-launch-{app_id}");
     let log_app_id = app_id.clone();
-    let spawned = std::thread::Builder::new().name(thread_name).spawn(move || {
-        if let Err(err) =
-            launch_bookmark_from_menu(&app_id, launcher.as_deref(), temp_token.as_deref())
-        {
-            error!(app_id = %app_id, error = %err, "tray launch failed");
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            if let Err(err) =
+                launch_bookmark_from_menu(&app_id, launcher.as_deref(), temp_token.as_deref())
+            {
+                error!(app_id = %app_id, error = %err, "tray launch failed");
+            }
+        });
     if let Err(err) = spawned {
         error!(app_id = %log_app_id, error = %err, "spawn launch thread failed");
     }
@@ -833,6 +854,11 @@ fn launch_bookmark_from_menu(
         } else {
             launch_bookmark(&bookmark)
         };
+        let outcome_message = launch_result.as_ref().err().map(|err| err.to_string());
+        crate::toast::notify_toast(crate::toast::launch_outcome_toast(
+            &bookmark.name,
+            outcome_message.as_deref().map_or(Ok(()), Err),
+        ));
         if let Err(err) = &launch_result {
             if err
                 .to_string()
@@ -921,10 +947,16 @@ fn write_tray_shutdown_marker() -> Result<()> {
     fs::write(path, std::process::id().to_string()).context("write tray shutdown marker")
 }
 
-fn open_manager_window() -> Result<()> {
+fn open_manager_window(tab: Option<&str>) -> Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = tab;
     #[cfg(target_os = "windows")]
     {
-        Command::new(std::env::current_exe().context("resolve tray executable")?)
+        let mut command = Command::new(std::env::current_exe().context("resolve tray executable")?);
+        if let Some(tab) = tab {
+            command.env(crate::ui::MANAGER_TAB_ENV, tab);
+        }
+        command
             .arg("manage")
             .creation_flags(CREATE_NO_WINDOW | 0x0000_0008)
             .stdin(Stdio::null())

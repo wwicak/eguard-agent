@@ -2,11 +2,18 @@
 
 mod app;
 mod launcher;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod manager_html;
 mod protocol;
 mod state;
+mod prefs;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod toast;
 mod tray;
 #[cfg(target_os = "windows")]
 mod ui;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod ui_model;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
