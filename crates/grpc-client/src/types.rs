@@ -245,6 +245,8 @@ pub struct DlpStatusEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct HeartbeatRuntimeEnvelope {
     #[serde(default)]
+    pub ztna_sessions: Vec<HeartbeatZtnaSession>,
+    #[serde(default)]
     pub status: HeartbeatAgentStatusEnvelope,
     #[serde(default)]
     pub resource_usage: HeartbeatResourceUsageEnvelope,
@@ -252,6 +254,17 @@ pub struct HeartbeatRuntimeEnvelope {
     pub buffered_events: i64,
     #[serde(default)]
     pub dlp_status: DlpStatusEnvelope,
+}
+
+/// One active ZTNA session as reported in the agent heartbeat.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct HeartbeatZtnaSession {
+    pub session_id: String,
+    pub app_id: String,
+    pub tunnel_ip: String,
+    pub transport: String,
+    pub active_connections: i32,
+    pub started_at_unix: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

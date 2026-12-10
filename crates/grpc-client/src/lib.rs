@@ -19,7 +19,8 @@ pub use types::{
     CampaignAlertResponse, CertificatePolicyEnvelope, CommandEnvelope, ComplianceCheckEnvelope,
     ComplianceEnvelope, DlpStatusEnvelope, EnrollmentEnvelope, EnrollmentResultEnvelope,
     EventEnvelope, FleetBaselineEnvelope, HeartbeatAgentStatusEnvelope,
-    HeartbeatResourceUsageEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope, IocSignal,
-    IocSignalBatch, PolicyEnvelope, ResponseEnvelope, ServerState, ThreatIntelVersionEnvelope,
-    TlsConfig, TransportMode, ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope,
+    HeartbeatResourceUsageEnvelope, HeartbeatRuntimeEnvelope, HeartbeatZtnaSession,
+    InventoryEnvelope, IocSignal, IocSignalBatch, PolicyEnvelope, ResponseEnvelope, ServerState,
+    ThreatIntelVersionEnvelope, TlsConfig, TransportMode, ZtnaBookmarkEnvelope,
+    ZtnaBookmarkListEnvelope,
 };

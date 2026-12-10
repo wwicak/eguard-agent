@@ -708,6 +708,7 @@ async fn send_heartbeat_http_includes_runtime_status_and_resource_usage() {
             "cfg-h1",
             "active",
             Some(&crate::types::HeartbeatRuntimeEnvelope {
+                ztna_sessions: Vec::new(),
                 status: crate::types::HeartbeatAgentStatusEnvelope {
                     mode: "active".to_string(),
                     autonomous_response_enabled: true,
@@ -2192,6 +2193,7 @@ async fn send_heartbeat_grpc_captures_agent_and_compliance_and_config_version() 
             "cfg-v7",
             "active",
             Some(&crate::types::HeartbeatRuntimeEnvelope {
+                ztna_sessions: Vec::new(),
                 status: crate::types::HeartbeatAgentStatusEnvelope {
                     mode: "active".to_string(),
                     autonomous_response_enabled: true,
@@ -2655,4 +2657,28 @@ async fn fetch_latest_threat_intel_grpc_returns_some_with_expected_fields() {
     }
 
     server.shutdown().await;
+}
+
+#[test]
+fn heartbeat_ztna_sessions_map_transport_to_proto_enum() {
+    let session = |transport: &str| crate::types::HeartbeatZtnaSession {
+        session_id: "s-1".into(),
+        app_id: "app-1".into(),
+        tunnel_ip: "100.64.0.2".into(),
+        transport: transport.into(),
+        active_connections: 3,
+        started_at_unix: 1_700_000_000,
+    };
+    let wg = super::client_grpc::ztna_session_to_pb(&session("wireguard"));
+    assert_eq!(wg.transport, pb::ZtnaTransport::Wireguard as i32);
+    assert_eq!(
+        (wg.session_id.as_str(), wg.app_id.as_str()),
+        ("s-1", "app-1")
+    );
+    assert_eq!(
+        (wg.active_connections, wg.started_at_unix),
+        (3, 1_700_000_000)
+    );
+    let tls = super::client_grpc::ztna_session_to_pb(&session("tls_fallback"));
+    assert_eq!(tls.transport, pb::ZtnaTransport::TlsFallback as i32);
 }
