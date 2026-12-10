@@ -12,26 +12,36 @@ use std::time::Duration;
 #[cfg(target_os = "windows")]
 use anyhow::{anyhow, Context, Result};
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use crate::{TunnelGrant, WireguardIdentity};
 
 #[cfg(target_os = "windows")]
 const ZTNA_TUNNEL_NAME: &str = "eguard-ztna";
 
+/// Install the single `eguard-ztna` interface for *all* active grants (union of
+/// allowed IPs, one `[Peer]` per gateway).
+///
+/// Known limitation: the WireGuard service is uninstalled and reinstalled on
+/// every change, so adding/removing one session briefly (~1 s) interrupts
+/// traffic of every other session. Callers skip re-applies when the rendered
+/// routes are unchanged (e.g. TTL renewals) to keep blips rare.
 #[cfg(target_os = "windows")]
 pub fn apply_windows_tunnel_grant(
     data_dir: &Path,
     identity: &WireguardIdentity,
-    grant: &TunnelGrant,
+    grants: &[TunnelGrant],
 ) -> Result<()> {
+    anyhow::ensure!(
+        !grants.is_empty(),
+        "cannot apply an empty tunnel configuration"
+    );
     let config_path = config_path(data_dir);
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create ztna tunnel dir {}", parent.display()))?;
     }
 
-    let allowed_ips = effective_allowed_ips(grant);
-    let rendered = render_config(identity, grant, &allowed_ips);
+    let rendered = render_merged_config(identity, grants)?;
     fs::write(&config_path, rendered)
         .with_context(|| format!("write ztna tunnel config {}", config_path.display()))?;
 
@@ -152,7 +162,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn effective_allowed_ips(grant: &TunnelGrant) -> Vec<String> {
     let mut allowed = Vec::new();
     for cidr in &grant.allowed_ips {
@@ -167,7 +177,45 @@ fn effective_allowed_ips(grant: &TunnelGrant) -> Vec<String> {
     allowed
 }
 
-#[cfg(target_os = "windows")]
+/// Render one interface with routes grouped by gateway public key. Reject ambiguous
+/// route ownership rather than silently routing an app through another gateway.
+#[cfg(any(target_os = "windows", test))]
+fn render_merged_config(
+    identity: &WireguardIdentity,
+    grants: &[TunnelGrant],
+) -> anyhow::Result<String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut addresses = BTreeSet::new();
+    let mut peers: BTreeMap<&str, (&str, BTreeSet<String>)> = BTreeMap::new();
+    let mut owners = BTreeMap::new();
+    for grant in grants {
+        addresses.insert(format!("{}/32", grant.tunnel_ip.trim()));
+        let key = grant.server_wg_public_key.trim();
+        let endpoint = grant.server_endpoint.trim();
+        let peer = peers
+            .entry(key)
+            .or_insert_with(|| (endpoint, BTreeSet::new()));
+        anyhow::ensure!(peer.0 == endpoint, "conflicting endpoints for gateway");
+        for ip in effective_allowed_ips(grant) {
+            if let Some(owner) = owners.insert(ip.clone(), key) {
+                anyhow::ensure!(owner == key, "conflicting gateway route ownership");
+            }
+            peer.1.insert(ip);
+        }
+    }
+    let mut rendered = format!(
+        "[Interface]\nPrivateKey = {}\nAddress = {}\n",
+        identity.private_key_b64.trim(),
+        addresses.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    for (key, (endpoint, ips)) in peers {
+        rendered.push_str(&format!("\n[Peer]\nPublicKey = {key}\nEndpoint = {endpoint}\nAllowedIPs = {}\nPersistentKeepalive = 25\n", ips.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    Ok(rendered)
+}
+
+/// Legacy single-grant renderer, kept as the reference for the merged output.
+#[cfg(test)]
 fn render_config(
     identity: &WireguardIdentity,
     grant: &TunnelGrant,
@@ -183,10 +231,31 @@ fn render_config(
     )
 }
 
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(test)]
 mod tests {
     use super::{effective_allowed_ips, render_config};
     use crate::{TunnelGrant, WireguardIdentity};
+
+    #[test]
+    fn merged_config_unions_routes_and_groups_peers() {
+        let a = sample_grant();
+        let mut b = a.clone();
+        b.allowed_ips = vec!["10.200.0.9/32".into()];
+        let rendered =
+            super::render_merged_config(&sample_identity(), &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(rendered.matches("[Peer]").count(), 1);
+        assert!(rendered.contains("10.200.0.9/32"));
+        b.server_wg_public_key = "other-gateway".into();
+        assert_eq!(
+            super::render_merged_config(&sample_identity(), &[a.clone(), b.clone()])
+                .unwrap()
+                .matches("[Peer]")
+                .count(),
+            2
+        );
+        b.allowed_ips = a.allowed_ips.clone();
+        assert!(super::render_merged_config(&sample_identity(), &[a, b]).is_err());
+    }
 
     fn sample_identity() -> WireguardIdentity {
         WireguardIdentity {
@@ -208,7 +277,17 @@ mod tests {
             allowed_ips: vec!["0.0.0.0/0".to_string(), "172.16.10.11/32".to_string()],
             ttl_seconds: 300,
             transport: "wireguard".to_string(),
+            connection_mode: String::new(),
+            bastion: None,
         }
+    }
+
+    #[test]
+    fn single_grant_merged_config_matches_legacy_render() {
+        let grant = sample_grant();
+        let legacy = render_config(&sample_identity(), &grant, &effective_allowed_ips(&grant));
+        let merged = super::render_merged_config(&sample_identity(), &[grant]).unwrap();
+        assert_eq!(merged, legacy);
     }
 
     #[test]

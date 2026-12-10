@@ -17,6 +17,7 @@ fn event(ts: i64) -> EventEnvelope {
 
 fn detection_event(ts: i64, pid: u32) -> TelemetryEvent {
     TelemetryEvent {
+        user: None,
         ts_unix: ts,
         event_class: EventClass::ProcessExec,
         pid,
@@ -129,6 +130,7 @@ fn telemetry_audit_payload_includes_rule_attribution() {
     };
 
     let event = detection::TelemetryEvent {
+        user: None,
         ts_unix: 1,
         event_class: detection::EventClass::ProcessExec,
         pid: 9001,
@@ -247,6 +249,7 @@ fn telemetry_payload_includes_nac_fields() {
     };
 
     let event = detection::TelemetryEvent {
+        user: None,
         ts_unix: 10,
         event_class: detection::EventClass::ProcessExec,
         pid: 42,
@@ -353,6 +356,7 @@ fn telemetry_payload_includes_correlation_event_fields() {
     };
 
     let event = detection::TelemetryEvent {
+        user: None,
         ts_unix: 99,
         event_class: detection::EventClass::ProcessExec,
         pid: 99,

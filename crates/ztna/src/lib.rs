@@ -2,7 +2,7 @@ mod client;
 mod listener;
 mod tunnel;
 mod types;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod windows_tunnel;
 
 pub use client::{TunnelClient, TunnelClientConfig};

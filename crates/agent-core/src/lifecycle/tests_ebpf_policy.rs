@@ -565,7 +565,7 @@ fn sampling_never_skips_file_mutations_under_backpressure() {
     ]);
 
     let event = runtime.dequeue_sampled_raw_event(8).expect("file mutation");
-    assert_eq!(event.event_type, platform_linux::EventType::FileWrite);
+    assert!(matches!(event.event_type, platform_linux::EventType::FileWrite));
 }
 
 #[test]

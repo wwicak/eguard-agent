@@ -24,7 +24,7 @@ use self_protect::SelfProtectEngine;
 #[cfg(target_os = "linux")]
 use self_protect::{apply_linux_hardening, LinuxHardeningConfig};
 use tokio::task::JoinSet;
-use ztna::{LocalForwardHandle, TunnelClient, TunnelClientConfig};
+use ztna::{TunnelClient, TunnelClientConfig};
 
 use crate::config::{AgentConfig, AgentMode};
 use crate::detection_state::SharedDetectionState;
@@ -349,11 +349,9 @@ pub struct AgentRuntime {
     /// result is sent here so the tick loop can apply the lightweight
     /// engine swap without blocking heartbeat / telemetry.
     pub(super) background_reload_rx: Option<std::sync::mpsc::Receiver<BackgroundReloadResult>>,
+    /// Concurrent ZTNA sessions keyed by app_id, sharing one WireGuard tunnel.
+    pub(super) ztna_sessions: super::ztna_sessions::ZtnaSessionTable,
     pub(super) ztna_client: Option<TunnelClient>,
-    pub(super) ztna_forward: Option<LocalForwardHandle>,
-    pub(super) ztna_last_request_unix: Option<i64>,
-    pub(super) ztna_last_session_id: Option<String>,
-    pub(super) ztna_last_app_id: Option<String>,
     pub(super) ztna_last_outcome: Option<String>,
     pub(super) tray_bookmark_refresh_pending: bool,
 }
@@ -787,11 +785,8 @@ impl AgentRuntime {
             response_report_tasks: JoinSet::new(),
             deferred_bundle_bootstrap_pending: false,
             background_reload_rx: None,
+            ztna_sessions: super::ztna_tunnel::new_ztna_session_table(),
             ztna_client,
-            ztna_forward: None,
-            ztna_last_request_unix: None,
-            ztna_last_session_id: None,
-            ztna_last_app_id: None,
             ztna_last_outcome: None,
             tray_bookmark_refresh_pending: false,
         };
@@ -799,6 +794,7 @@ impl AgentRuntime {
         if let Err(err) = runtime.ensure_ztna_wireguard_identity() {
             warn!(error = %err, "failed to resolve ztna wireguard identity");
         }
+        runtime.seed_configured_ztna_app();
         runtime.bootstrap_threat_intel_replay_floor();
 
         // On macOS, defer the heavy bundle loading until after the first
@@ -845,7 +841,7 @@ impl AgentRuntime {
     }
 
     pub async fn shutdown(&mut self) {
-        self.stop_ztna_session(Some("agent shutdown")).await;
+        self.stop_all_ztna_sessions("agent shutdown", false).await;
         if let Err(err) = self.queue_all_pam_launch_cleanup() {
             warn!(error = %err, "failed to queue pam cleanup during agent shutdown");
         }

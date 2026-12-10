@@ -15,11 +15,12 @@ pub use buffer::{
 pub use client::Client;
 pub use retry::RetryPolicy;
 pub use types::{
-    ArtifactUploadEnvelope, ArtifactUploadResult, BaselineProfileEnvelope, CampaignAlert,
-    CampaignAlertResponse, CertificatePolicyEnvelope, CommandEnvelope, ComplianceCheckEnvelope,
-    ComplianceEnvelope, DlpStatusEnvelope, EnrollmentEnvelope, EnrollmentResultEnvelope,
-    EventEnvelope, FleetBaselineEnvelope, HeartbeatAgentStatusEnvelope,
-    HeartbeatResourceUsageEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope, IocSignal,
-    IocSignalBatch, PolicyEnvelope, ResponseEnvelope, ServerState, ThreatIntelVersionEnvelope,
-    TlsConfig, TransportMode, ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope,
+    ArtifactUploadEnvelope, ArtifactUploadResult, BaselineProfileEnvelope, BookmarkCredential,
+    CampaignAlert, CampaignAlertResponse, CertificatePolicyEnvelope, CommandEnvelope,
+    ComplianceCheckEnvelope, ComplianceEnvelope, DlpStatusEnvelope, EnrollmentEnvelope,
+    EnrollmentResultEnvelope, EventEnvelope, FleetBaselineEnvelope, HeartbeatAgentStatusEnvelope,
+    HeartbeatResourceUsageEnvelope, HeartbeatRuntimeEnvelope, HeartbeatZtnaSession,
+    InventoryEnvelope, IocSignal, IocSignalBatch, PolicyEnvelope, ResponseEnvelope, ServerState,
+    ThreatIntelVersionEnvelope, TlsConfig, TransportMode, ZtnaBookmarkEnvelope,
+    ZtnaBookmarkListEnvelope,
 };

@@ -1,7 +1,8 @@
 use baseline::BaselineStatus;
 use grpc_client::{
     ComplianceCheckEnvelope, DlpStatusEnvelope, HeartbeatAgentStatusEnvelope,
-    HeartbeatResourceUsageEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope,
+    HeartbeatResourceUsageEnvelope, HeartbeatRuntimeEnvelope, HeartbeatZtnaSession,
+    InventoryEnvelope,
 };
 use tracing::debug;
 
@@ -51,6 +52,20 @@ impl AgentRuntime {
         }
     }
 
+    fn heartbeat_ztna_sessions(&self) -> Vec<HeartbeatZtnaSession> {
+        self.ztna_sessions
+            .sessions()
+            .map(|(app_id, session)| HeartbeatZtnaSession {
+                session_id: session.session_id.clone(),
+                app_id: app_id.clone(),
+                tunnel_ip: session.grant.tunnel_ip.clone(),
+                transport: session.grant.transport.clone(),
+                active_connections: session.active_connections().unwrap_or(0) as i32,
+                started_at_unix: session.started_at,
+            })
+            .collect()
+    }
+
     pub(crate) fn build_heartbeat_runtime_payload(
         &self,
         baseline_status: &str,
@@ -85,6 +100,7 @@ impl AgentRuntime {
             queue_pressure_label(response_queue_pressure_grade.max(report_queue_pressure_grade));
 
         HeartbeatRuntimeEnvelope {
+            ztna_sessions: self.heartbeat_ztna_sessions(),
             status: HeartbeatAgentStatusEnvelope {
                 mode: snapshot.runtime_mode.clone(),
                 autonomous_response_enabled: response_cfg.autonomous_response,

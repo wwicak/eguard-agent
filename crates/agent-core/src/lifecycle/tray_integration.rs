@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use grpc_client::ZtnaBookmarkListEnvelope;
+use grpc_client::{BookmarkCredential, ZtnaBookmarkListEnvelope};
 use pam::PamHttpClient;
 use serde::{Deserialize, Serialize};
 use tokio::time::{timeout, Duration};
@@ -78,6 +78,12 @@ struct BookmarkEntry {
     display_hint: Option<String>,
     #[serde(default)]
     user_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    credentials: Vec<BookmarkCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -241,7 +247,13 @@ impl AgentRuntime {
                 None
             }
         };
+        // `None` means "no bookmark data yet" (HTTP transport, or cache just
+        // cleared by Refresh); an empty server list arrives as `Some`. Keep the
+        // last good cache rather than blanking the tray.
         let Some(payload) = payload else {
+            if path.exists() {
+                return Ok(());
+            }
             return write_json(&path, &BookmarkState::default());
         };
         let state = bookmark_state_from_envelope(&payload);
@@ -252,32 +264,24 @@ impl AgentRuntime {
     async fn apply_tray_command(&mut self, command: &TrayCommand) -> Result<()> {
         match command {
             TrayCommand::Disconnect { session_id } => {
-                if self.ztna_last_session_id.as_deref() == Some(session_id.as_str()) {
-                    // The agent only has one active ZTNA target; stopping the session
-                    // without clearing it made ensure_ztna_tunnel_if_due() re-request a
-                    // grant on the next tick (~1 s), so "Disconnect" looked like a no-op.
-                    self.config.ztna_app_id = None;
-                    self.config.ztna_forward_host = None;
-                    self.config.ztna_forward_port = None;
-                    self.ztna_last_request_unix = None;
-                    self.stop_ztna_session(Some("disconnected from tray request"))
-                        .await;
-                } else {
-                    info!(requested_session_id = %session_id, active_session_id = ?self.ztna_last_session_id, "ignoring tray disconnect for inactive session");
+                // Per-app disconnect: only this session's grant, listener and
+                // routes go away; other sessions stay up.
+                if !self
+                    .close_ztna_session_id(session_id, "disconnected from tray request")
+                    .await
+                {
+                    info!(requested_session_id = %session_id, "ignoring tray disconnect for inactive session");
                 }
             }
             TrayCommand::DisconnectAll => {
-                self.config.ztna_app_id = None;
-                self.config.ztna_forward_host = None;
-                self.config.ztna_forward_port = None;
-                self.ztna_last_request_unix = None;
-                self.stop_ztna_session(Some("all sessions disconnected from tray request"))
+                self.stop_all_ztna_sessions("all sessions disconnected from tray request", false)
                     .await;
-                info!("cleared active ztna target from disconnect all request");
+                info!("cleared all ztna targets from disconnect all request");
             }
             TrayCommand::DisableTransport => {
                 self.config.transport_mode = "http".to_string();
-                self.stop_ztna_session(Some("transport disabled from tray request"))
+                // Targets are kept: apps reconnect after the request interval.
+                self.stop_all_ztna_sessions("transport disabled from tray request", true)
                     .await;
                 info!(transport = %self.config.transport_mode, "applied tray transport disable");
             }
@@ -303,25 +307,8 @@ impl AgentRuntime {
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .map(str::to_string);
-                    let requested_forward_port = *forward_port;
-                    let same_app_active = self.ztna_last_session_id.is_some()
-                        && self.ztna_last_app_id.as_deref().map(str::trim) == Some(app_id)
-                        && self.config.ztna_forward_host == requested_forward_host
-                        && self.config.ztna_forward_port == requested_forward_port;
-                    if same_app_active {
-                        info!(app_id, forward_host = ?requested_forward_host, forward_port = ?requested_forward_port, "ignoring duplicate tray open app request for active session");
-                        return Ok(());
-                    }
-
-                    self.config.ztna_app_id = Some(app_id.to_string());
-                    self.config.ztna_forward_host = requested_forward_host;
-                    self.config.ztna_forward_port = requested_forward_port;
-                    self.ztna_last_request_unix = None;
-                    if self.ztna_forward.is_some() || self.ztna_last_session_id.is_some() {
-                        self.stop_ztna_session(Some("switching app from tray request"))
-                            .await;
-                    }
-                    info!(app_id, forward_host = ?self.config.ztna_forward_host, forward_port = ?self.config.ztna_forward_port, "queued tray open app request into runtime");
+                    // Adds or refreshes this app's session; other sessions stay up.
+                    self.request_ztna_app(app_id, requested_forward_host, *forward_port);
                 }
             }
             TrayCommand::CleanupPamLaunch { checkout_id } => {
@@ -423,53 +410,50 @@ impl AgentRuntime {
     }
 
     async fn collect_tray_sessions(&self, now_unix: i64) -> Vec<SessionEntry> {
-        if let Some(sessions) = self.active_ztna_sessions_from_controller(now_unix).await {
-            if !sessions.is_empty() {
-                return sessions;
-            }
+        let remote = self.active_ztna_sessions_from_controller(now_unix).await;
+        if self.ztna_sessions.is_empty() {
+            // Nothing tracked locally (e.g. right after restart): show what the
+            // controller still considers active for this agent.
+            return remote.unwrap_or_default();
         }
-
-        let mut sessions = Vec::new();
-        if self.ztna_last_session_id.is_some() || self.ztna_forward.is_some() {
-            let app_id = self
-                .config
-                .ztna_app_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("ztna-app")
-                .to_string();
-            let session_id = self
-                .ztna_last_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("pending")
-                .to_string();
-            sessions.push(SessionEntry {
-                session_id,
+        let mut sessions: Vec<SessionEntry> = self
+            .ztna_sessions
+            .sessions()
+            .map(|(app_id, session)| SessionEntry {
+                session_id: session.session_id.clone(),
                 app_id: app_id.clone(),
-                app_name: app_id,
-                transport: "wireguard".to_string(),
+                app_name: app_id.clone(),
+                transport: session.grant.transport.clone(),
                 status: "active".to_string(),
-                started_at: self.ztna_last_request_unix,
-                last_activity_at: Some(
-                    self.ztna_forward
-                        .as_ref()
-                        .map(|forward| forward.last_activity_unix())
-                        .filter(|value| *value > 0)
-                        .unwrap_or(now_unix),
-                ),
+                started_at: Some(session.started_at),
+                last_activity_at: Some(session.last_activity_unix()),
                 last_outcome: self.ztna_last_outcome.clone(),
-                local_url: self
-                    .ztna_forward
+                local_url: session
+                    .forward
                     .as_ref()
                     .map(|forward| format!("http://{}", forward.listen_addr)),
                 bytes_tx: None,
                 bytes_rx: None,
-                active_connections: None,
+                active_connections: session.active_connections().map(|n| n as i32),
                 tunnel_latency_ms: None,
-            });
+            })
+            .collect();
+        for local in &mut sessions {
+            let Some(r) = remote
+                .iter()
+                .flatten()
+                .find(|r| r.session_id == local.session_id)
+            else {
+                continue;
+            };
+            local.bytes_tx = r.bytes_tx;
+            local.bytes_rx = r.bytes_rx;
+            local.tunnel_latency_ms = r.tunnel_latency_ms;
+            if local.local_url.is_none() {
+                // Direct routes bypass the forwarder; the gateway sees the traffic.
+                local.active_connections = r.active_connections;
+                local.last_activity_at = r.last_activity_at;
+            }
         }
         sessions
     }
@@ -496,7 +480,7 @@ impl AgentRuntime {
             .map(|session| SessionEntry {
                 session_id: session.session_id,
                 app_id: session.app_id.clone(),
-                app_name: session.app_id,
+                app_name: session.app_id.clone(),
                 transport: session.transport,
                 status: if session.status.trim().is_empty() {
                     "active".to_string()
@@ -509,8 +493,9 @@ impl AgentRuntime {
                 ),
                 last_outcome: self.ztna_last_outcome.clone(),
                 local_url: self
-                    .ztna_forward
-                    .as_ref()
+                    .ztna_sessions
+                    .session(&session.app_id)
+                    .and_then(|s| s.forward.as_ref())
                     .map(|forward| format!("http://{}", forward.listen_addr)),
                 bytes_tx: Some(session.bytes_tx),
                 bytes_rx: Some(session.bytes_rx),
@@ -519,22 +504,6 @@ impl AgentRuntime {
             })
             .collect::<Vec<_>>();
         Some(active)
-    }
-
-    pub(super) async fn stop_ztna_session(&mut self, reason: Option<&str>) {
-        if let Some(handle) = self.ztna_forward.take() {
-            handle.stop().await;
-        }
-        if let Err(err) = self.remove_ztna_wireguard_tunnel() {
-            warn!(error = %err, "failed removing ztna wireguard tunnel during session stop");
-        }
-        self.release_ztna_session(reason.unwrap_or("session stopped"))
-            .await;
-        self.ztna_last_session_id = None;
-        self.ztna_last_app_id = None;
-        if let Some(reason) = reason {
-            info!(reason, "ztna session stopped");
-        }
     }
 
     pub(super) fn queue_all_pam_launch_cleanup(&self) -> Result<()> {
@@ -769,6 +738,9 @@ fn bookmark_state_from_envelope(payload: &ZtnaBookmarkListEnvelope) -> BookmarkS
                 } else {
                     Some(bookmark.user_hint.clone())
                 },
+                credentials: bookmark.credentials.clone(),
+                policy_decision: bookmark.policy_decision.clone(),
+                policy_reason: bookmark.policy_reason.clone(),
             })
             .collect(),
     }
@@ -785,7 +757,7 @@ mod tests {
     };
     use crate::config::AgentConfig;
     use crate::lifecycle::{shared_env_var_lock, AgentRuntime};
-    use grpc_client::{ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope};
+    use grpc_client::{BookmarkCredential, ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope};
     use ztna::LocalForwardManager;
 
     #[tokio::test]
@@ -797,11 +769,8 @@ mod tests {
 
         let mut cfg = AgentConfig::default();
         cfg.ztna_enabled = true;
-        cfg.ztna_app_id = Some("rdp-prod".to_string());
         let mut runtime = AgentRuntime::new(cfg).expect("runtime");
-        runtime.ztna_last_request_unix = Some(1_700_000_000);
-        runtime.ztna_last_session_id = Some("session-123".to_string());
-        runtime.ztna_forward = Some(start_test_forward().await);
+        install_test_session(&mut runtime, "rdp-prod", "session-123", "10.1.0.1", true).await;
 
         runtime
             .sync_tray_state(1_700_000_100)
@@ -814,6 +783,88 @@ mod tests {
         assert_eq!(state.sessions.len(), 1);
         assert_eq!(state.sessions[0].session_id, "session-123");
         assert_eq!(state.sessions[0].app_id, "rdp-prod");
+        assert!(state.sessions[0].local_url.is_some());
+    }
+
+    #[tokio::test]
+    async fn tray_cache_and_heartbeat_list_all_concurrent_sessions() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-sync-multi-session");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        install_test_session(&mut runtime, "rdp-prod", "s-rdp", "10.1.0.1", true).await;
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", false).await;
+
+        runtime
+            .write_tray_session_state(1_700_000_100)
+            .await
+            .expect("write sessions");
+        let state: SessionState =
+            read_json_or_default(&session_state_path().expect("session path")).expect("read");
+        let ids: Vec<_> = state
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-rdp", "s-ssh"]);
+
+        let heartbeat = runtime.build_heartbeat_runtime_payload("active");
+        let mut reported: Vec<_> = heartbeat
+            .ztna_sessions
+            .iter()
+            .map(|s| (s.app_id.as_str(), s.session_id.as_str()))
+            .collect();
+        reported.sort();
+        assert_eq!(reported, vec![("rdp-prod", "s-rdp"), ("ssh-prod", "s-ssh")]);
+    }
+
+    #[tokio::test]
+    async fn disconnect_by_session_id_keeps_other_sessions() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-disconnect-one");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        install_test_session(&mut runtime, "rdp-prod", "s-rdp", "10.1.0.1", true).await;
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", true).await;
+
+        runtime
+            .apply_tray_command(&TrayCommand::Disconnect {
+                session_id: "s-rdp".into(),
+            })
+            .await
+            .expect("disconnect");
+        assert!(runtime.ztna_sessions.session("rdp-prod").is_none());
+        assert_eq!(
+            runtime
+                .ztna_sessions
+                .session("ssh-prod")
+                .unwrap()
+                .session_id,
+            "s-ssh"
+        );
+        // Not re-requested on the next tick: the target is gone.
+        runtime
+            .ensure_ztna_tunnel_if_due(1_700_000_500)
+            .await
+            .expect("tick");
+        assert!(runtime.ztna_sessions.session("rdp-prod").is_none());
+
+        // Unknown session ids are ignored without touching active sessions.
+        runtime
+            .apply_tray_command(&TrayCommand::Disconnect {
+                session_id: "nope".into(),
+            })
+            .await
+            .expect("disconnect unknown");
+        assert_eq!(runtime.ztna_sessions.sessions().count(), 1);
     }
 
     #[tokio::test]
@@ -826,6 +877,9 @@ mod tests {
         let mut cfg = AgentConfig::default();
         cfg.dlp_enabled = true;
         cfg.dlp_max_file_scan_size_mb = 10;
+        // Missing rule pack -> scanner not loaded -> degraded (empty path would
+        // load the embedded default rules).
+        cfg.dlp_rules_path = tray_dir.join("missing-rules.json").display().to_string();
         let mut runtime = AgentRuntime::new(cfg).expect("runtime");
         runtime.last_dlp_detection = Some((1_700_000_001, "id.nik".to_string()));
 
@@ -858,7 +912,11 @@ mod tests {
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
 
-        let cfg = AgentConfig::default();
+        // Bookmarks are pushed over gRPC (HTTP has no bookmark cache), and the
+        // tray sync only touches the control plane when ZTNA is enabled.
+        let mut cfg = AgentConfig::default();
+        cfg.transport_mode = "grpc".to_string();
+        cfg.ztna_enabled = true;
         let mut runtime = AgentRuntime::new(cfg).expect("runtime");
         runtime
             .client
@@ -879,6 +937,14 @@ mod tests {
                     target_port: 22,
                     display_hint: String::new(),
                     user_hint: "admin".to_string(),
+                    credentials: vec![BookmarkCredential {
+                        id: 42,
+                        label: "Prod root".to_string(),
+                        username: "root".to_string(),
+                        credential_type: "password".to_string(),
+                    }],
+                    policy_decision: Some("deny".to_string()),
+                    policy_reason: Some("device not compliant".to_string()),
                 }],
             }));
 
@@ -894,6 +960,25 @@ mod tests {
         assert_eq!(state.bookmarks.len(), 1);
         assert_eq!(state.bookmarks[0].app_id, "app-1");
         assert_eq!(state.bookmarks[0].app_type, "ssh");
+        assert_eq!(state.bookmarks[0].credentials.len(), 1);
+        assert_eq!(state.bookmarks[0].credentials[0].id, 42);
+        assert_eq!(state.bookmarks[0].credentials[0].username, "root");
+        assert_eq!(state.bookmarks[0].policy_decision.as_deref(), Some("deny"));
+        assert_eq!(
+            state.bookmarks[0].policy_reason.as_deref(),
+            Some("device not compliant")
+        );
+
+        let raw: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(bookmark_state_path().expect("bookmark path"))
+                .expect("read raw bookmark json"),
+        )
+        .expect("parse raw bookmark json");
+        let entry = &raw["bookmarks"][0];
+        assert_eq!(entry["credentials"][0]["label"], "Prod root");
+        assert_eq!(entry["credentials"][0]["credential_type"], "password");
+        assert_eq!(entry["policy_decision"], "deny");
+        assert_eq!(entry["policy_reason"], "device not compliant");
     }
 
     #[tokio::test]
@@ -905,10 +990,9 @@ mod tests {
 
         let mut cfg = AgentConfig::default();
         cfg.ztna_enabled = true;
-        cfg.ztna_app_id = Some("ssh-prod".to_string());
         let mut runtime = AgentRuntime::new(cfg).expect("runtime");
-        runtime.ztna_last_session_id = Some("session-456".to_string());
-        runtime.ztna_forward = Some(start_test_forward().await);
+        install_test_session(&mut runtime, "ssh-prod", "session-456", "10.1.0.1", true).await;
+        install_test_session(&mut runtime, "rdp-prod", "session-789", "10.2.0.1", true).await;
 
         let queue = TrayCommandQueue {
             commands: vec![super::QueuedTrayCommand {
@@ -931,8 +1015,7 @@ mod tests {
                 .expect("read session state");
         assert!(queue.commands.is_empty());
         assert!(state.sessions.is_empty());
-        assert!(runtime.ztna_forward.is_none());
-        assert!(runtime.ztna_last_session_id.is_none());
+        assert!(runtime.ztna_sessions.is_empty());
     }
 
     #[tokio::test]
@@ -982,6 +1065,7 @@ mod tests {
                     target_port: 22,
                     display_hint: String::new(),
                     user_hint: "admin".to_string(),
+                    ..Default::default()
                 }],
             }));
 
@@ -1024,6 +1108,9 @@ mod tests {
                 target_port: Some(22),
                 display_hint: None,
                 user_hint: Some("admin".to_string()),
+                credentials: Vec::new(),
+                policy_decision: None,
+                policy_reason: None,
             }],
         };
         super::write_json(&bookmark_state_path().expect("bookmark path"), &initial)
@@ -1070,6 +1157,9 @@ mod tests {
                 target_port: Some(22),
                 display_hint: None,
                 user_hint: Some("admin".to_string()),
+                credentials: Vec::new(),
+                policy_decision: None,
+                policy_reason: None,
             }],
         };
         super::write_json(&bookmark_state_path().expect("bookmark path"), &initial)
@@ -1090,14 +1180,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_tray_state_open_app_resets_tunnel_request_backoff() {
+    async fn sync_tray_state_open_app_queues_target_without_stopping_others() {
         let _guard = shared_env_var_lock().lock().expect("env lock");
         let tray_dir = std::env::temp_dir().join("eguard-agent-tray-sync-open-app");
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
 
         let mut runtime = AgentRuntime::new(AgentConfig::default()).expect("runtime");
-        runtime.ztna_last_request_unix = Some(1_700_000_100);
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", true).await;
 
         let queue = TrayCommandQueue {
             commands: vec![super::QueuedTrayCommand {
@@ -1105,8 +1195,8 @@ mod tests {
                 created_at_unix: 1,
                 command: TrayCommand::OpenApp {
                     app_id: "rdp-prod".to_string(),
-                    forward_host: None,
-                    forward_port: None,
+                    forward_host: Some(" rdp.internal ".to_string()),
+                    forward_port: Some(3389),
                 },
             }],
         };
@@ -1117,8 +1207,56 @@ mod tests {
             .await
             .expect("sync tray state");
 
-        assert_eq!(runtime.config.ztna_app_id.as_deref(), Some("rdp-prod"));
-        assert!(runtime.ztna_last_request_unix.is_none());
+        let pending = runtime
+            .ztna_sessions
+            .target("rdp-prod")
+            .expect("queued target");
+        assert_eq!(pending.target.host.as_deref(), Some("rdp.internal"));
+        assert_eq!(pending.target.port, Some(3389));
+        assert!(
+            pending.last_request_unix.is_none(),
+            "requested on the next tick"
+        );
+        assert_eq!(
+            runtime
+                .ztna_sessions
+                .session("ssh-prod")
+                .unwrap()
+                .session_id,
+            "s-ssh"
+        );
+    }
+
+    async fn install_test_session(
+        runtime: &mut AgentRuntime,
+        app_id: &str,
+        session_id: &str,
+        service_ip: &str,
+        with_forward: bool,
+    ) {
+        use crate::lifecycle::ztna_sessions::{ActiveZtnaSession, ForwardTarget};
+        let grant: ztna::TunnelGrant = serde_json::from_value(serde_json::json!({
+            "session_id": session_id, "server_wg_public_key": "gw", "server_endpoint": "gw:51820",
+            "tunnel_ip": "100.64.0.2", "service_ip": service_ip,
+            "allowed_ips": [format!("{service_ip}/32")], "ttl_seconds": 1800, "transport": "wireguard"
+        }))
+        .expect("grant");
+        let forward = if with_forward {
+            Some(start_test_forward().await)
+        } else {
+            None
+        };
+        let target = ForwardTarget {
+            host: Some("svc".into()),
+            port: Some(22),
+        };
+        let agent_id = runtime.config.agent_id.clone();
+        let session = ActiveZtnaSession::new(grant, target, forward, 1_700_000_000);
+        runtime
+            .ztna_sessions
+            .upsert(&agent_id, app_id, session)
+            .map_err(|(err, _)| err)
+            .expect("install session");
     }
 
     async fn start_test_forward() -> ztna::LocalForwardHandle {

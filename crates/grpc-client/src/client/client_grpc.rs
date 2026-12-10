@@ -7,11 +7,11 @@ use tracing::warn;
 
 use crate::pb;
 use crate::types::{
-    ArtifactUploadEnvelope, ArtifactUploadResult, CertificatePolicyEnvelope, CommandEnvelope,
-    ComplianceEnvelope, EnrollmentEnvelope, EnrollmentResultEnvelope, EventEnvelope,
-    FleetBaselineEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope, PolicyEnvelope,
-    ResponseEnvelope, ServerState, ThreatIntelVersionEnvelope, ZtnaBookmarkEnvelope,
-    ZtnaBookmarkListEnvelope,
+    ArtifactUploadEnvelope, ArtifactUploadResult, BookmarkCredential, CertificatePolicyEnvelope,
+    CommandEnvelope, ComplianceEnvelope, EnrollmentEnvelope, EnrollmentResultEnvelope,
+    EventEnvelope, FleetBaselineEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope,
+    PolicyEnvelope, ResponseEnvelope, ServerState, ThreatIntelVersionEnvelope,
+    ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope,
 };
 
 use super::{
@@ -156,7 +156,9 @@ impl Client {
                     }),
                     config_version: config_version.to_string(),
                     buffered_events: runtime.map(|r| r.buffered_events).unwrap_or(0),
-                    ztna_sessions: Vec::new(),
+                    ztna_sessions: runtime
+                        .map(|r| r.ztna_sessions.iter().map(ztna_session_to_pb).collect())
+                        .unwrap_or_default(),
                     last_bookmark_version,
                     dlp_status: runtime.map(dlp_status_from_runtime),
                     compliance_status: compliance_status.to_string(),
@@ -689,6 +691,9 @@ fn bookmarks_from_pb(list: &pb::BookmarkList) -> ZtnaBookmarkListEnvelope {
                 target_port: bookmark_target_port(entry),
                 display_hint: bookmark_display_hint(entry),
                 user_hint: bookmark_user_hint(entry),
+                credentials: bookmark_credentials(entry),
+                policy_decision: bookmark_policy_decision(entry),
+                policy_reason: bookmark_policy_reason(entry),
             })
             .collect(),
     }
@@ -740,6 +745,34 @@ fn bookmark_user_hint(entry: &pb::ApplicationBookmark) -> String {
     }
 }
 
+fn bookmark_credentials(entry: &pb::ApplicationBookmark) -> Vec<BookmarkCredential> {
+    entry
+        .credentials
+        .iter()
+        .map(|cred| BookmarkCredential {
+            id: cred.id,
+            label: cred.label.clone(),
+            username: cred.username.clone(),
+            credential_type: cred.credential_type.clone(),
+        })
+        .collect()
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn bookmark_policy_decision(entry: &pb::ApplicationBookmark) -> Option<String> {
+    non_empty_trimmed(entry.policy_decision.as_deref())
+}
+
+fn bookmark_policy_reason(entry: &pb::ApplicationBookmark) -> Option<String> {
+    non_empty_trimmed(entry.policy_reason.as_deref())
+}
+
 fn map_threat_intel_response(res: pb::ThreatIntelVersion) -> Option<ThreatIntelVersionEnvelope> {
     if res.version.is_empty() {
         return None;
@@ -780,5 +813,28 @@ fn map_overall_status(overall: &str, fallback: &str) -> pb::ComplianceStatus {
         "pass" | "compliant" | "in_grace" | "grace" => pb::ComplianceStatus::Compliant,
         "fail" | "non_compliant" | "non-compliant" => pb::ComplianceStatus::NonCompliant,
         _ => pb::ComplianceStatus::Error,
+    }
+}
+
+/// Map a heartbeat ZTNA session onto the proto message. Unknown transports
+/// default to WireGuard (proto value 0), the only tunnel the agent installs.
+pub(super) fn ztna_session_to_pb(s: &crate::types::HeartbeatZtnaSession) -> pb::ActiveZtnaSession {
+    let transport = if s.transport.trim().eq_ignore_ascii_case("tls_fallback")
+        || s.transport.trim().eq_ignore_ascii_case("tls")
+    {
+        pb::ZtnaTransport::TlsFallback
+    } else {
+        pb::ZtnaTransport::Wireguard
+    };
+    pb::ActiveZtnaSession {
+        session_id: s.session_id.clone(),
+        app_id: s.app_id.clone(),
+        tunnel_ip: s.tunnel_ip.clone(),
+        transport: transport as i32,
+        bytes_tx: 0,
+        bytes_rx: 0,
+        active_connections: s.active_connections,
+        tunnel_latency_ms: 0,
+        started_at_unix: s.started_at_unix,
     }
 }

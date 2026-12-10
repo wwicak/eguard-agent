@@ -428,11 +428,15 @@ fn alternate_grpc_server_addr_switches_known_agent_ports() {
         Some("10.0.0.1:50053")
     );
 
-    let c_https = Client::new("https://agent.example:50053".to_string());
+    let c_https = Client::new("https://agent.example:50052".to_string());
     assert_eq!(
         c_https.alternate_grpc_server_addr().as_deref(),
-        Some("https://agent.example:50052")
+        Some("https://agent.example:50053")
     );
+
+    // Fallback is one-way since 74ecdd1: 50053 has no alternate.
+    let c_alt = Client::new("https://agent.example:50053".to_string());
+    assert_eq!(c_alt.alternate_grpc_server_addr(), None);
 }
 
 #[test]
@@ -704,6 +708,7 @@ async fn send_heartbeat_http_includes_runtime_status_and_resource_usage() {
             "cfg-h1",
             "active",
             Some(&crate::types::HeartbeatRuntimeEnvelope {
+                ztna_sessions: Vec::new(),
                 status: crate::types::HeartbeatAgentStatusEnvelope {
                     mode: "active".to_string(),
                     autonomous_response_enabled: true,
@@ -2188,6 +2193,7 @@ async fn send_heartbeat_grpc_captures_agent_and_compliance_and_config_version() 
             "cfg-v7",
             "active",
             Some(&crate::types::HeartbeatRuntimeEnvelope {
+                ztna_sessions: Vec::new(),
                 status: crate::types::HeartbeatAgentStatusEnvelope {
                     mode: "active".to_string(),
                     autonomous_response_enabled: true,
@@ -2288,21 +2294,41 @@ async fn send_heartbeat_grpc_reuses_cached_bookmark_version() {
         let mut guard = state.lock().expect("state lock");
         guard.heartbeat_ztna_bookmarks = Some(pb::BookmarkList {
             version: "bookmarks-v1".to_string(),
-            bookmarks: vec![pb::ApplicationBookmark {
-                app_id: "app-1".to_string(),
-                name: "Prod SSH".to_string(),
-                icon: "terminal".to_string(),
-                app_type: "ssh".to_string(),
-                description: "jump host".to_string(),
-                health_status: "healthy".to_string(),
-                launch_uri: "eguard-ztna://launch?app_id=app-1&app_type=ssh&target=host"
-                    .to_string(),
-                launcher_supported: true,
-                target_host: "host".to_string(),
-                target_port: 22,
-                display_hint: String::new(),
-                user_hint: "admin".to_string(),
-            }],
+            bookmarks: vec![
+                pb::ApplicationBookmark {
+                    app_id: "app-1".to_string(),
+                    name: "Prod SSH".to_string(),
+                    icon: "terminal".to_string(),
+                    app_type: "ssh".to_string(),
+                    description: "jump host".to_string(),
+                    health_status: "healthy".to_string(),
+                    launch_uri: "eguard-ztna://launch?app_id=app-1&app_type=ssh&target=host"
+                        .to_string(),
+                    launcher_supported: true,
+                    target_host: "host".to_string(),
+                    target_port: 22,
+                    display_hint: String::new(),
+                    user_hint: "admin".to_string(),
+                    credentials: vec![pb::BookmarkCredential {
+                        id: 42,
+                        label: "Prod root".to_string(),
+                        username: "root".to_string(),
+                        credential_type: "password".to_string(),
+                    }],
+                    policy_decision: Some("allow".to_string()),
+                    policy_reason: None,
+                },
+                pb::ApplicationBookmark {
+                    app_id: "app-2".to_string(),
+                    name: "Finance RDP".to_string(),
+                    app_type: "rdp".to_string(),
+                    target_host: "fin".to_string(),
+                    target_port: 3389,
+                    policy_decision: Some("deny".to_string()),
+                    policy_reason: Some("device not compliant".to_string()),
+                    ..Default::default()
+                },
+            ],
             generated_at_unix: 1_700_000_000,
         });
     }
@@ -2314,6 +2340,29 @@ async fn send_heartbeat_grpc_reuses_cached_bookmark_version() {
         .send_heartbeat("agent-bookmark-1", "compliant")
         .await
         .expect("first heartbeat should succeed");
+
+    let cached = client
+        .fetch_ztna_bookmarks()
+        .await
+        .expect("fetch bookmarks")
+        .expect("bookmarks cached from heartbeat");
+    assert_eq!(cached.bookmarks.len(), 2);
+    let ssh = &cached.bookmarks[0];
+    assert_eq!(
+        ssh.credentials,
+        vec![crate::types::BookmarkCredential {
+            id: 42,
+            label: "Prod root".to_string(),
+            username: "root".to_string(),
+            credential_type: "password".to_string(),
+        }]
+    );
+    assert_eq!(ssh.policy_decision.as_deref(), Some("allow"));
+    assert_eq!(ssh.policy_reason, None);
+    let rdp = &cached.bookmarks[1];
+    assert!(rdp.credentials.is_empty());
+    assert_eq!(rdp.policy_decision.as_deref(), Some("deny"));
+    assert_eq!(rdp.policy_reason.as_deref(), Some("device not compliant"));
     client
         .send_heartbeat("agent-bookmark-1", "compliant")
         .await
@@ -2651,4 +2700,28 @@ async fn fetch_latest_threat_intel_grpc_returns_some_with_expected_fields() {
     }
 
     server.shutdown().await;
+}
+
+#[test]
+fn heartbeat_ztna_sessions_map_transport_to_proto_enum() {
+    let session = |transport: &str| crate::types::HeartbeatZtnaSession {
+        session_id: "s-1".into(),
+        app_id: "app-1".into(),
+        tunnel_ip: "100.64.0.2".into(),
+        transport: transport.into(),
+        active_connections: 3,
+        started_at_unix: 1_700_000_000,
+    };
+    let wg = super::client_grpc::ztna_session_to_pb(&session("wireguard"));
+    assert_eq!(wg.transport, pb::ZtnaTransport::Wireguard as i32);
+    assert_eq!(
+        (wg.session_id.as_str(), wg.app_id.as_str()),
+        ("s-1", "app-1")
+    );
+    assert_eq!(
+        (wg.active_connections, wg.started_at_unix),
+        (3, 1_700_000_000)
+    );
+    let tls = super::client_grpc::ztna_session_to_pb(&session("tls_fallback"));
+    assert_eq!(tls.transport, pb::ZtnaTransport::TlsFallback as i32);
 }

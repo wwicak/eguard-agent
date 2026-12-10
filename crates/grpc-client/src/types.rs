@@ -245,6 +245,8 @@ pub struct DlpStatusEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct HeartbeatRuntimeEnvelope {
     #[serde(default)]
+    pub ztna_sessions: Vec<HeartbeatZtnaSession>,
+    #[serde(default)]
     pub status: HeartbeatAgentStatusEnvelope,
     #[serde(default)]
     pub resource_usage: HeartbeatResourceUsageEnvelope,
@@ -252,6 +254,17 @@ pub struct HeartbeatRuntimeEnvelope {
     pub buffered_events: i64,
     #[serde(default)]
     pub dlp_status: DlpStatusEnvelope,
+}
+
+/// One active ZTNA session as reported in the agent heartbeat.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct HeartbeatZtnaSession {
+    pub session_id: String,
+    pub app_id: String,
+    pub tunnel_ip: String,
+    pub transport: String,
+    pub active_connections: i32,
+    pub started_at_unix: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +313,24 @@ pub struct ZtnaBookmarkEnvelope {
     pub display_hint: String,
     #[serde(default)]
     pub user_hint: String,
+    #[serde(default)]
+    pub credentials: Vec<BookmarkCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct BookmarkCredential {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub credential_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

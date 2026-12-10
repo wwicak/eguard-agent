@@ -267,6 +267,7 @@ mod tests {
             config_version: config_version.to_string(),
             baseline_status: baseline_status.to_string(),
             runtime: HeartbeatRuntimeEnvelope {
+                ztna_sessions: Vec::new(),
                 status: HeartbeatAgentStatusEnvelope {
                     mode: "active".to_string(),
                     ..HeartbeatAgentStatusEnvelope::default()
