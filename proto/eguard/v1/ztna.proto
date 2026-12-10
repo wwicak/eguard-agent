@@ -183,6 +183,16 @@ message ApplicationBookmark {
   uint32 target_port = 10;
   string display_hint = 11;
   string user_hint = 12;
+  repeated BookmarkCredential credentials = 13;
+  optional string policy_decision = 14;
+  optional string policy_reason = 15;
+}
+
+message BookmarkCredential {
+  int64 id = 1;
+  string label = 2;
+  string username = 3;
+  string credential_type = 4;
 }
 
 message BookmarkList {
