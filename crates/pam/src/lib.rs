@@ -9,6 +9,6 @@ pub use client::{
     CheckoutEnvelope, CheckoutRequest, ListCheckoutsEnvelope, PamCheckoutRecord, PamHttpClient,
     ResolvedCredential,
 };
-pub use launch::{launch_ssh_request, SshLaunchMode, SshLaunchOutcome};
+pub use launch::{launch_ssh_request, run_askpass, SshLaunchMode, SshLaunchOutcome};
 pub use secret::SecretString;
 pub use types::SshLaunchRequest;

@@ -63,6 +63,9 @@ enum Command {
     CleanupAllPamLaunches,
     Tray,
     Watchdog { parent_pid: u32 },
+    /// Internal: SSH_ASKPASS helper for PAM password launches.
+    #[command(hide = true)]
+    Askpass,
 }
 
 #[tokio::main]
@@ -75,6 +78,10 @@ async fn main() {
 }
 
 async fn real_main() -> Result<()> {
+    // askpass must not touch logs/start-menu/etc; it only prints the secret.
+    if std::env::args().nth(1).as_deref() == Some("askpass") {
+        return pam::run_askpass();
+    }
     init_logging();
     #[cfg(target_os = "windows")]
     let _ = ensure_start_menu_shortcut();
@@ -121,6 +128,7 @@ async fn real_main() -> Result<()> {
             tray::run_windows_tray()
         }
         Command::Watchdog { parent_pid } => run_tray_watchdog(parent_pid),
+        Command::Askpass => pam::run_askpass(),
     }
 }
 

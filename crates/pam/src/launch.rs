@@ -139,18 +139,65 @@ fn launch_native_ssh(request: &SshLaunchRequest) -> Result<(Child, Vec<PathBuf>)
         cmd.arg("-i").arg(&key_path);
         cleanup_paths.push(key_path);
     }
+    // Password credential (PAM) with OpenSSH: ssh refuses to read a password from a
+    // pipe, so hand it over via SSH_ASKPASS. The askpass program is this executable
+    // (`eguard-tray askpass <file>`), which prints the secret once and deletes the file.
+    if let Some(password) = request.password.as_deref().filter(|v| !v.trim().is_empty()) {
+        let secret_path = write_temp_secret_file(password)?;
+        cleanup_paths.push(secret_path.clone());
+        let askpass_exe = std::env::current_exe().context("resolve askpass executable")?;
+        // ssh only honours SSH_ASKPASS when it has no controlling terminal unless
+        // SSH_ASKPASS_REQUIRE=force (OpenSSH >= 8.4, which Windows 10/11 ship).
+        cmd.env("SSH_ASKPASS", &askpass_exe);
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env("EGUARD_ASKPASS_FILE", &secret_path);
+        cmd.env("DISPLAY", "eguard:0");
+        cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
+        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+        cmd.arg("-o").arg("PreferredAuthentications=password,keyboard-interactive");
+    }
     cmd.arg(target);
     let child = spawn_detached(cmd, "ssh")?;
     Ok((child, cleanup_paths))
 }
 
 fn spawn_detached(mut cmd: Command, label: &str) -> Result<Child> {
+    // The SSH client is an interactive terminal: it needs a visible console
+    // (previously launched with CREATE_NO_WINDOW -> nothing appeared for the user).
+    #[cfg(target_os = "windows")]
     if label == "ssh" {
-        #[cfg(target_os = "windows")]
-        configure_hidden_console_command(&mut cmd);
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
     }
+    let _ = label;
     cmd.spawn()
         .with_context(|| format!("launch {label} client"))
+}
+
+fn write_temp_secret_file(secret: &str) -> Result<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let path = std::env::temp_dir().join(format!("eguard-pam-askpass-{stamp}.txt"));
+    fs::write(&path, secret).with_context(|| format!("write temp secret {}", path.display()))?;
+    apply_restrictive_key_file_permissions(&path)?;
+    Ok(path)
+}
+
+/// `eguard-tray askpass`: print the one-shot secret for SSH_ASKPASS and remove it.
+pub fn run_askpass() -> Result<()> {
+    use std::io::Write;
+    let path = std::env::var_os("EGUARD_ASKPASS_FILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("EGUARD_ASKPASS_FILE not set"))?;
+    let secret = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let _ = fs::remove_file(&path);
+    let mut out = std::io::stdout().lock();
+    out.write_all(secret.trim_end_matches(['\r', '\n']).as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
 }
 
 fn write_temp_key_file(private_key_pem: &str) -> Result<PathBuf> {
