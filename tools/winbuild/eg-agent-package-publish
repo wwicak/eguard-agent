@@ -1,0 +1,35 @@
+#!/bin/bash
+# Publish a Windows agent package uploaded by the Win11 build host to the agent-server package dir.
+# Usage: eg-agent-package-publish windows-<version>
+set -euo pipefail
+NAME="${1:?usage: eg-agent-package-publish windows-<version>}"
+[[ "$NAME" =~ ^windows-[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad name $NAME" >&2; exit 2; }
+VER="${NAME#windows-}"
+LINE="${VER%.*}"                     # 15.1.5 -> 15.1
+UP="/srv/agent-upload/$NAME"
+P="/usr/local/eg/var/agent-packages/windows-$LINE"
+ENV=/usr/local/eg/var/conf/agent-server-ztna.env
+LOG=/root/rel-ztna/publish.log
+exec >>"$LOG" 2>&1
+echo "=== publish $NAME $(date -Is)"
+[ -d "$UP" ] || { echo "upload dir $UP missing"; exit 3; }
+cd "$UP"
+for f in "eguard-agent-$VER-x64.msi" "eguard-tray-$VER-x64.exe" "eguard-agent-$VER-x64.exe" "eguard-setup-$VER-x64.exe" install.ps1 SHA256SUMS; do
+  [ -f "$f" ] || { echo "missing $f"; exit 4; }
+done
+sha256sum -c SHA256SUMS
+# atomic swap with one-level rollback copy
+[ -d "$P" ] && { rm -rf "$P.prev"; mv "$P" "$P.prev"; }
+mkdir -p "$P" && cp -a "$UP"/. "$P"/ && chown -R eg:eg "$P" && chmod -R u=rwX,go=rX "$P"
+sed -i "s/^EGUARD_AGENT_INSTALL_VERSION=.*/EGUARD_AGENT_INSTALL_VERSION=$VER/" "$ENV"
+grep -q '^EGUARD_AGENT_INSTALL_VERSION=' "$ENV" || echo "EGUARD_AGENT_INSTALL_VERSION=$VER" >> "$ENV"
+systemctl restart eguard-agent-server
+sleep 4
+systemctl is-active eguard-agent-server
+for e in windows windows-tray windows-exe windows-setup; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:50054/api/v1/agent-install/$e"); echo "$e $code"
+  [ "$code" = 200 ] || { echo "verify failed; rolling back"; rm -rf "$P"; mv "$P.prev" "$P"; systemctl restart eguard-agent-server; exit 5; }
+done
+curl -s http://127.0.0.1:50054/api/v1/agent-install/windows-tray/sha256; echo
+rm -rf "$UP"
+echo "=== published $VER"
