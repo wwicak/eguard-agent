@@ -31,6 +31,20 @@ fn configure_hidden_console_command(cmd: &mut Command) {
         .stderr(Stdio::null());
 }
 
+/// Run a future to completion from any thread. Launch work runs on plain worker
+/// threads (no tokio runtime); `Handle::current()` there panics and silently kills
+/// the launch. Inside a runtime thread fall back to block_in_place.
+fn block_on_any<F: std::future::Future>(fut: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime")
+            .block_on(fut),
+    }
+}
+
 pub fn launch_bookmark(bookmark: &BookmarkEntry) -> Result<()> {
     let request = LaunchRequest::parse(&bookmark.launch_uri)
         .with_context(|| format!("parse launch uri for {}", bookmark.app_id))?;
@@ -80,12 +94,7 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
         None => return Ok(()),
     };
     let client = PamHttpClient::new(base_url)?;
-    let envelope = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(client.list_checkouts()))?
-    } else {
-        let runtime = tokio::runtime::Runtime::new()?;
-        runtime.block_on(client.list_checkouts())?
-    };
+    let envelope = block_on_any(client.list_checkouts())?;
     let bookmarks = BookmarkState::load_default()?;
     for entry in waiting {
         let checkout_status = if let Some(challenge_id) = entry
@@ -94,12 +103,7 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            match if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                tokio::task::block_in_place(|| handle.block_on(client.approval_status(challenge_id)))
-            } else {
-                let runtime = tokio::runtime::Runtime::new()?;
-                runtime.block_on(client.approval_status(challenge_id))
-            } {
+            match block_on_any(client.approval_status(challenge_id)) {
                 Ok(status) => status,
                 Err(_) => continue,
             }
@@ -303,14 +307,12 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
     let agent_id =
         resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for bastion session"))?;
     let client = PamHttpClient::new(base_url)?;
-    let envelope = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(client.create_bastion_session(
+    let envelope = block_on_any(client.create_bastion_session(
             &BastionSessionRequest {
                 agent_id,
                 app_id: request.app_id.clone(),
             },
-        ))
-    })?;
+        ))?;
     if let Some(session) = envelope.session.as_ref() {
         let mode = session.proxy_mode.trim().to_ascii_lowercase();
         let has_proxy_fields = bastion_session_has_proxy_fields(session);
@@ -420,8 +422,7 @@ fn launch_browser_terminal(request: &LaunchRequest) -> Result<()> {
     let agent_id =
         resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for browser terminal"))?;
     let client = PamHttpClient::new(base_url)?;
-    let envelope = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(client.create_browser_terminal_session(
+    let envelope = block_on_any(client.create_browser_terminal_session(
             &BrowserTerminalSessionRequest {
                 agent_id,
                 app_id: request.app_id.clone(),
@@ -429,8 +430,7 @@ fn launch_browser_terminal(request: &LaunchRequest) -> Result<()> {
                 user_id: request.user.clone(),
                 requested_duration_min: Some(60),
             },
-        ))
-    })?;
+        ))?;
     let url = envelope.url.trim();
     if url.is_empty() {
         return Err(anyhow!("browser terminal missing launch url"));
@@ -472,9 +472,7 @@ fn maybe_checkout_password(request: &LaunchRequest) -> Result<Option<CheckedOutP
             .filter(|value| !value.is_empty()),
     };
     info!(app_id = %request.app_id, target = %request.target, credential_id, launcher = ?request.launcher, temp_token = req.temp_token.is_some(), "requesting PAM checkout");
-    let envelope = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(client.checkout(&req))
-    })?;
+    let envelope = block_on_any(client.checkout(&req))?;
     info!(app_id = %request.app_id, status = %envelope.status, checkout_id = envelope.checkout.as_ref().map(|value| value.id), reason = ?envelope.reason, mfa_status = ?envelope.mfa_status, "received PAM checkout response");
     if envelope.status.eq_ignore_ascii_case("pending_approval") {
         let target = request.target.clone();
@@ -1053,10 +1051,7 @@ fn force_cleanup_entry(entry: &PamLaunchEntry, reason: Option<&str>) {
     }
     if let Some(base_url) = entry.base_url.as_deref() {
         if let Ok(client) = PamHttpClient::new(base_url.to_string()) {
-            let result = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(client.checkin(entry.checkout_id, reason))
-            });
+            let result = block_on_any(client.checkin(entry.checkout_id, reason));
             if let Err(err) = result {
                 warn!(checkout_id = entry.checkout_id, error = %err, "pam cleanup checkin failed");
             }
