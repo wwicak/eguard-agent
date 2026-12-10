@@ -80,14 +80,6 @@ pub fn notify_toast(toast: Toast) {
     }
 }
 
-pub fn notify(title: &str, body: &str) {
-    notify_toast(Toast {
-        level: ToastLevel::Info,
-        title: title.into(),
-        body: body.into(),
-    });
-}
-
 #[cfg(not(target_os = "windows"))]
 fn show(toast: Toast) {
     tracing::info!(title = %toast.title, body = %toast.body, "toast (no-op on this platform)");

@@ -2,6 +2,8 @@
 
 mod app;
 mod launcher;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod manager_html;
 mod protocol;
 mod state;
 mod prefs;
