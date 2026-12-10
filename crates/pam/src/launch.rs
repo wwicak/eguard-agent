@@ -74,15 +74,15 @@ pub fn resolve_ssh_launch_mode(request: &SshLaunchRequest) -> SshLaunchMode {
     if preferred == "browser" || preferred == "html5" || preferred == "web" {
         return SshLaunchMode::BrowserHtml5;
     }
+    if preferred == "putty" {
+        return SshLaunchMode::Putty;
+    }
     if request
         .private_key_pem
         .as_deref()
         .is_some_and(|v| !v.trim().is_empty())
     {
         return SshLaunchMode::NativeSsh;
-    }
-    if preferred == "putty" {
-        return SshLaunchMode::Putty;
     }
     if preferred == "ssh" || preferred == "openssh" {
         return SshLaunchMode::NativeSsh;
@@ -102,7 +102,18 @@ fn target_is_web_url(target: &str) -> bool {
 }
 
 fn launch_putty(request: &SshLaunchRequest) -> Result<Child> {
-    let putty = find_putty().ok_or_else(|| anyhow!("PuTTY client `putty.exe` not found"))?;
+    if request
+        .private_key_pem
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+    {
+        return Err(anyhow!("PuTTY cannot use the supplied PEM private key. Choose OpenSSH in Settings > Clients > SSH."));
+    }
+    let putty = find_putty().ok_or_else(|| {
+        anyhow!(
+            "PuTTY client `putty.exe` not found. Install PuTTY or change Settings > Clients > SSH."
+        )
+    })?;
     let mut cmd = Command::new(putty);
     cmd.arg("-ssh");
     cmd.arg(request.target.trim());
@@ -120,7 +131,7 @@ fn launch_putty(request: &SshLaunchRequest) -> Result<Child> {
 
 fn launch_native_ssh(request: &SshLaunchRequest) -> Result<(Child, Vec<PathBuf>)> {
     let ssh_exe = find_in_path(&["ssh.exe"])
-        .ok_or_else(|| anyhow!("OpenSSH client `ssh.exe` not found in PATH"))?;
+        .ok_or_else(|| anyhow!("OpenSSH client `ssh.exe` not found in PATH. Install OpenSSH or change Settings > Clients > SSH."))?;
     let target = match request.user.as_deref() {
         Some(user) if !user.trim().is_empty() => format!("{}@{}", user.trim(), request.target),
         _ => request.target.clone(),
@@ -154,7 +165,8 @@ fn launch_native_ssh(request: &SshLaunchRequest) -> Result<(Child, Vec<PathBuf>)
         cmd.env("DISPLAY", "eguard:0");
         cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        cmd.arg("-o").arg("PreferredAuthentications=password,keyboard-interactive");
+        cmd.arg("-o")
+            .arg("PreferredAuthentications=password,keyboard-interactive");
     }
     cmd.arg(target);
     let child = spawn_detached(cmd, "ssh")?;
@@ -175,14 +187,74 @@ fn spawn_detached(mut cmd: Command, label: &str) -> Result<Child> {
 }
 
 fn write_temp_secret_file(secret: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis();
-    let path = std::env::temp_dir().join(format!("eguard-pam-askpass-{stamp}.txt"));
-    fs::write(&path, secret).with_context(|| format!("write temp secret {}", path.display()))?;
-    apply_restrictive_key_file_permissions(&path)?;
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "eguard-pam-secret-{}-{stamp}-{}.txt",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).context("create one-shot secret file")?;
+        // Restrict the empty file before writing any secret bytes.
+        apply_restrictive_key_file_permissions(&path)?;
+        file.write_all(secret.as_bytes())
+            .context("write one-shot secret file")?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
     Ok(path)
+}
+
+/// RAII cleanup also covers template errors and failed process creation.
+#[derive(Debug)]
+pub struct OneShotSecret {
+    path: PathBuf,
+}
+
+impl OneShotSecret {
+    pub fn new(secret: &str) -> Result<Self> {
+        Ok(Self {
+            path: write_temp_secret_file(secret)?,
+        })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Run on the child watcher thread. Remove on exit or timeout, whichever is first.
+    pub fn wait_until_exit(self, exited: impl FnMut() -> bool) {
+        self.wait_until_exit_for(std::time::Duration::from_secs(30), exited);
+    }
+
+    fn wait_until_exit_for(self, timeout: std::time::Duration, mut exited: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !exited() && start.elapsed() < timeout {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for OneShotSecret {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// `eguard-tray askpass`: print the one-shot secret for SSH_ASKPASS and remove it.
@@ -332,6 +404,43 @@ fn open_external_url(target: &str) -> Result<()> {
 mod tests {
     use super::{resolve_ssh_launch_mode, SshLaunchMode};
     use crate::types::SshLaunchRequest;
+
+    #[test]
+    fn one_shot_secret_is_removed_on_fake_child_exit_and_timeout() {
+        for exited in [true, false] {
+            let secret = super::OneShotSecret::new("test-only-secret").unwrap();
+            let path = secret.path().to_owned();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "test-only-secret");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            secret.wait_until_exit_for(std::time::Duration::ZERO, || exited);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn one_shot_secret_is_removed_on_launch_error() {
+        let secret = super::OneShotSecret::new("test-only-secret").unwrap();
+        let path = secret.path().to_owned();
+        drop(secret);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn explicit_putty_is_not_silently_changed_for_private_keys() {
+        let req = SshLaunchRequest {
+            launcher: Some("putty".into()),
+            private_key_pem: Some("test-only-key".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_ssh_launch_mode(&req), SshLaunchMode::Putty);
+    }
 
     #[test]
     fn prefers_browser_mode_for_http_targets() {

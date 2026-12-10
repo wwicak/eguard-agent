@@ -12,13 +12,14 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 use anyhow::{anyhow, Context, Result};
 use pam::{
     launch_ssh_request, ApprovalStatusEnvelope, BastionSessionRecord, BastionSessionRequest,
-    BrowserTerminalSessionRequest, CheckoutRequest, PamHttpClient, SecretString,
-    SshLaunchRequest,
+    BrowserTerminalSessionRequest, CheckoutRequest, PamHttpClient, SecretString, SshLaunchRequest,
 };
 use tracing::{info, warn};
 
 use crate::app::open_external_url;
+use crate::prefs::{self, ArgContext, CustomClient, LauncherChoice};
 use crate::protocol::LaunchRequest;
+use crate::state::TrayPreferences;
 use crate::state::{
     clear_launch_request_entry, upsert_launch_request_entry, BookmarkEntry, BookmarkState,
     LaunchRequestEntry, LaunchRequestState, PamLaunchEntry, PamLaunchState, SessionState,
@@ -46,8 +47,17 @@ fn block_on_any<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 pub fn launch_bookmark(bookmark: &BookmarkEntry) -> Result<()> {
-    let request = LaunchRequest::parse(&bookmark.launch_uri)
+    let mut request = LaunchRequest::parse(&bookmark.launch_uri)
         .with_context(|| format!("parse launch uri for {}", bookmark.app_id))?;
+    let preferences = TrayPreferences::load_default().unwrap_or_default();
+    request.credential_id = select_credential(
+        None,
+        preferences
+            .per_app
+            .get(&bookmark.app_id)
+            .and_then(|p| p.credential_id),
+        request.credential_id,
+    );
     info!(app_id = %bookmark.app_id, app_type = %request.app_type, target = %request.target, launcher = ?request.launcher, credential_id = ?request.credential_id, "launch bookmark requested");
     launch_with_session_fallback(&bookmark.app_id, &request)
 }
@@ -58,6 +68,24 @@ pub fn launch_launch_request_with_session_fallback(request: &LaunchRequest) -> R
 }
 
 pub fn launch_launch_request(request: &LaunchRequest) -> Result<()> {
+    let preferences = TrayPreferences::load_default().unwrap_or_default();
+    let mut effective = request.clone();
+    effective.credential_id = select_credential(
+        request.credential_id,
+        preferences
+            .per_app
+            .get(&request.app_id)
+            .and_then(|p| p.credential_id),
+        None,
+    );
+    let choice = resolve_request_launcher(&preferences, request);
+    if let LauncherChoice::Custom(ref client) = choice {
+        return launch_custom(&effective, client);
+    }
+    if let LauncherChoice::BuiltIn(client) = choice {
+        effective.launcher = Some(client.to_string());
+    }
+    let request = &effective;
     if prefers_bastion_launcher(request) {
         return launch_bastion_session(request);
     }
@@ -209,8 +237,9 @@ fn cleanup_all_pam_launches_with_reason(reason: Option<&str>) -> Result<()> {
 fn launch_with_session_fallback(app_id: &str, request: &LaunchRequest) -> Result<()> {
     match normalized_app_type(&request.app_type).as_str() {
         "web" | "https" | "http" => {
-            let target = wait_for_web_launch_target(app_id, &request.target);
-            open_external_url(&target)
+            let mut resolved = request.clone();
+            resolved.target = wait_for_web_launch_target(app_id, &request.target);
+            launch_launch_request(&resolved)
         }
         "ssh" | "rdp" | "vnc" => {
             let resolved = resolve_request_via_local_forward(app_id, request);
@@ -218,6 +247,153 @@ fn launch_with_session_fallback(app_id: &str, request: &LaunchRequest) -> Result
         }
         _ => launch_launch_request(request),
     }
+}
+
+/// Explicit Connect-with selection wins, then remembered account, then bookmark default.
+fn select_credential(
+    explicit: Option<i64>,
+    remembered: Option<i64>,
+    default: Option<i64>,
+) -> Option<i64> {
+    explicit.or(remembered).or(default)
+}
+
+fn resolve_request_launcher(
+    preferences: &TrayPreferences,
+    request: &LaunchRequest,
+) -> LauncherChoice {
+    // Bastion is a legacy explicit server workflow, not a configurable local client.
+    if prefers_bastion_launcher(request) {
+        let _ = prefs::resolve_launcher(preferences, &request.app_type, &request.app_id);
+        return LauncherChoice::Auto;
+    }
+    // Reuse the shared resolver for temporary Connect-with overrides too.
+    let mut effective = preferences.clone();
+    if let Some(launcher) = request.launcher.as_ref() {
+        effective
+            .per_app
+            .entry(request.app_id.clone())
+            .or_default()
+            .launcher = Some(match launcher.trim() {
+            "ssh" => "openssh".to_string(),
+            "browser" | "web" => "html5".to_string(),
+            _ => launcher.clone(),
+        });
+    }
+    prefs::resolve_launcher(&effective, &request.app_type, &request.app_id)
+}
+
+fn custom_context(request: &LaunchRequest, user: Option<String>) -> ArgContext {
+    ArgContext {
+        host: Some(request.target.clone()),
+        port: request.port.map(u32::from).or_else(|| {
+            match normalized_app_type(&request.app_type).as_str() {
+                "ssh" => Some(22),
+                "rdp" => Some(3389),
+                "vnc" => Some(5900),
+                "https" => Some(443),
+                "http" | "web" => Some(80),
+                _ => None,
+            }
+        }),
+        user,
+        url: Some(request.target.clone()),
+        app_id: request.app_id.clone(),
+        session_id: SessionState::load_default()
+            .ok()
+            .and_then(|s| {
+                s.sessions
+                    .into_iter()
+                    .find(|s| s.app_id == request.app_id && s.status.eq_ignore_ascii_case("active"))
+            })
+            .map(|s| s.session_id)
+            .unwrap_or_default(),
+        password_file: None,
+    }
+}
+
+fn launch_custom(request: &LaunchRequest, client: &CustomClient) -> Result<()> {
+    // Validate before acquiring a PAM checkout. Render again with the secret path below.
+    let mut context = custom_context(request, request.user.clone());
+    prefs::render_args(&client.args, &context)?;
+    let checked_out = maybe_checkout_password(request)?;
+    if let Some(state) = checked_out.as_ref() {
+        context.user = Some(state.username.clone());
+    }
+    let password = checked_out.as_ref().and_then(|s| s.password.as_ref());
+    let secret = if client.args.contains("{password_file}") {
+        password
+            .map(|s| pam::launch::OneShotSecret::new(s.expose()))
+            .transpose()?
+    } else {
+        if password.is_some() {
+            info!(app_id = %request.app_id, "custom client does not accept password injection; enter the password manually");
+        }
+        None
+    };
+    context.password_file = secret
+        .as_ref()
+        .map(|s| s.path().to_string_lossy().into_owned());
+    let args = prefs::render_args(&client.args, &context)?;
+    let executable = resolve_custom_executable(&client.path)?;
+    let mut command = Command::new(&executable);
+    command.args(args);
+    if let Some(parent) = executable.parent().filter(|p| !p.as_os_str().is_empty()) {
+        command.current_dir(parent);
+    }
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE, including terminal clients
+    let mut child = command
+        .spawn()
+        .context("launch custom client; check Settings > Clients path and arguments")?;
+    let child_id = child.id();
+    // Persist before starting the watcher so a fast child cannot clear the entry
+    // before it is written. Start the watcher even if persistence fails.
+    let cleanup_paths: Vec<String> = secret
+        .as_ref()
+        .map(|s| vec![s.path().to_string_lossy().into_owned()])
+        .unwrap_or_default();
+    let recorded = if let Some(state) = checked_out.as_ref() {
+        record_pam_launch(
+            state.checkout_id,
+            &request.app_id,
+            &request.app_type,
+            child_id,
+            &request.target,
+            &cleanup_paths,
+            Some(&state.base_url),
+        )
+    } else {
+        Ok(())
+    };
+    let checkout = checked_out
+        .as_ref()
+        .map(|s| (s.base_url.clone(), s.checkout_id));
+    thread::spawn(move || {
+        if let Some(secret) = secret {
+            secret.wait_until_exit(|| child.try_wait().map(|s| s.is_some()).unwrap_or(true));
+        }
+        let _ = child.wait();
+        if let Some((base_url, checkout_id)) = checkout {
+            clear_pam_launch(checkout_id);
+            if let Ok(client) = PamHttpClient::new(base_url) {
+                let _ = block_on_any(client.checkin(checkout_id, Some("custom_client_exit")));
+            }
+        }
+    });
+    recorded
+}
+
+fn resolve_custom_executable(path: &str) -> Result<std::path::PathBuf> {
+    let candidate = std::path::PathBuf::from(path);
+    let executable = if candidate.is_file() {
+        Some(std::fs::canonicalize(candidate).context("resolve custom client executable")?)
+    } else {
+        find_in_path(&[path]).map(std::path::PathBuf::from)
+    };
+    executable.ok_or_else(|| {
+        anyhow!("Custom client executable not found. Check its path in Settings > Clients.")
+    })
 }
 
 fn normalized_app_type(value: &str) -> String {
@@ -307,12 +483,10 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
     let agent_id =
         resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for bastion session"))?;
     let client = PamHttpClient::new(base_url)?;
-    let envelope = block_on_any(client.create_bastion_session(
-            &BastionSessionRequest {
-                agent_id,
-                app_id: request.app_id.clone(),
-            },
-        ))?;
+    let envelope = block_on_any(client.create_bastion_session(&BastionSessionRequest {
+        agent_id,
+        app_id: request.app_id.clone(),
+    }))?;
     if let Some(session) = envelope.session.as_ref() {
         let mode = session.proxy_mode.trim().to_ascii_lowercase();
         let has_proxy_fields = bastion_session_has_proxy_fields(session);
@@ -423,14 +597,14 @@ fn launch_browser_terminal(request: &LaunchRequest) -> Result<()> {
         resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for browser terminal"))?;
     let client = PamHttpClient::new(base_url)?;
     let envelope = block_on_any(client.create_browser_terminal_session(
-            &BrowserTerminalSessionRequest {
-                agent_id,
-                app_id: request.app_id.clone(),
-                credential_id,
-                user_id: request.user.clone(),
-                requested_duration_min: Some(60),
-            },
-        ))?;
+        &BrowserTerminalSessionRequest {
+            agent_id,
+            app_id: request.app_id.clone(),
+            credential_id,
+            user_id: request.user.clone(),
+            requested_duration_min: Some(60),
+        },
+    ))?;
     let url = envelope.url.trim();
     if url.is_empty() {
         return Err(anyhow!("browser terminal missing launch url"));
@@ -803,9 +977,16 @@ fn launch_rdp_assisted_direct_bastion(
 }
 
 fn launch_rdp(request: &LaunchRequest) -> Result<()> {
+    let forced = request.launcher.as_deref() == Some("mstsc");
     let mstsc = find_in_path(&["mstsc.exe"])
-        .or_else(|| Some(String::from(r"C:\Windows\System32\mstsc.exe")))
-        .ok_or_else(|| anyhow!("`mstsc.exe` not available"))?;
+        .or_else(|| {
+            let path = std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32/mstsc.exe");
+            if !forced || path.is_file() { Some(path.to_string_lossy().into_owned()) } else { None }
+        })
+        .ok_or_else(|| anyhow!("Remote Desktop (mstsc.exe) is not available. Install it or change Settings > Clients > RDP."))?;
 
     let checked_out = maybe_checkout_rdp_password(request)?;
     let mut temp_rdp_path = None;
@@ -1216,6 +1397,116 @@ mod tests {
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[test]
+    fn preferences_and_connect_with_choose_expected_ssh_client() {
+        use crate::prefs::LauncherChoice;
+        let mut prefs = crate::state::TrayPreferences::default();
+        prefs.clients.ssh.default = "putty".into();
+        let mut request = crate::protocol::LaunchRequest::parse(
+            "eguard-ztna://launch?app_id=test&app_type=ssh&target=localhost",
+        )
+        .unwrap();
+        // Resolve only; this seam never spawns a process.
+        for (override_value, expected) in [
+            (None, "putty"),
+            (Some("openssh"), "openssh"),
+            (Some("html5"), "html5"),
+        ] {
+            request.launcher = override_value.map(str::to_string);
+            let choice = super::resolve_request_launcher(&prefs, &request);
+            assert_eq!(choice, LauncherChoice::BuiltIn(expected));
+            let ssh = pam::SshLaunchRequest {
+                launcher: Some(expected.into()),
+                ..Default::default()
+            };
+            let expected_mode = match expected {
+                "putty" => pam::SshLaunchMode::Putty,
+                "openssh" => pam::SshLaunchMode::NativeSsh,
+                _ => pam::SshLaunchMode::BrowserHtml5,
+            };
+            assert_eq!(pam::launch::resolve_ssh_launch_mode(&ssh), expected_mode);
+        }
+        request.launcher = Some("auto".into());
+        assert_eq!(
+            super::resolve_request_launcher(&prefs, &request),
+            LauncherChoice::Auto
+        );
+    }
+
+    #[test]
+    fn all_protocols_resolve_custom_and_per_app_overrides() {
+        use crate::prefs::{CustomClient, LauncherChoice};
+        let client = CustomClient {
+            id: "test-client".into(),
+            name: "Test client".into(),
+            path: "test-client.exe".into(),
+            args: "{host}".into(),
+        };
+        let mut prefs = crate::state::TrayPreferences::default();
+        for clients in [
+            &mut prefs.clients.ssh,
+            &mut prefs.clients.rdp,
+            &mut prefs.clients.vnc,
+            &mut prefs.clients.web,
+        ] {
+            clients.default = "custom:test-client".into();
+            clients.custom.push(client.clone());
+        }
+        for proto in ["ssh", "rdp", "vnc", "web"] {
+            let request = crate::protocol::LaunchRequest::parse(&format!(
+                "eguard-ztna://launch?app_id=test&app_type={proto}&target=localhost"
+            ))
+            .unwrap();
+            assert_eq!(
+                super::resolve_request_launcher(&prefs, &request),
+                LauncherChoice::Custom(client.clone())
+            );
+        }
+        prefs.per_app.entry("test".into()).or_default().launcher = Some("auto".into());
+        let request = crate::protocol::LaunchRequest::parse(
+            "eguard-ztna://launch?app_id=test&app_type=ssh&target=localhost",
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolve_request_launcher(&prefs, &request),
+            LauncherChoice::Auto
+        );
+    }
+
+    #[test]
+    fn credential_precedence() {
+        assert_eq!(super::select_credential(Some(3), Some(2), Some(1)), Some(3));
+        assert_eq!(super::select_credential(None, Some(2), Some(1)), Some(2));
+        assert_eq!(super::select_credential(None, None, Some(1)), Some(1));
+        assert_eq!(super::select_credential(None, None, None), None);
+    }
+
+    #[test]
+    fn custom_password_file_rendering_and_fake_child_cleanup() {
+        let secret = pam::launch::OneShotSecret::new("test-only-secret").unwrap();
+        let path = secret.path().to_owned();
+        let context = crate::prefs::ArgContext {
+            host: Some("host name".into()),
+            password_file: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let args = crate::prefs::render_args(
+            "--host={host} --password-file=\"{password_file}\"",
+            &context,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--host=host name".to_string(),
+                format!("--password-file={}", path.display())
+            ]
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "test-only-secret");
+        secret.wait_until_exit(|| true); // fake exited child
+        assert!(!path.exists());
+    }
 
     #[test]
     fn normalizes_app_type() {
