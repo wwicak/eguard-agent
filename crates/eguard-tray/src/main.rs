@@ -4,6 +4,7 @@ mod app;
 mod launcher;
 mod protocol;
 mod state;
+mod prefs;
 mod tray;
 #[cfg(target_os = "windows")]
 mod ui;

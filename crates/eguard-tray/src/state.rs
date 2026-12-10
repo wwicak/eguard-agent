@@ -6,6 +6,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub use crate::prefs::{
+    detect_installed_clients, render_args, resolve_launcher, AppPreferences, ArgContext,
+    ClientPreferences, CustomClient, DetectedClient, GeneralPreferences, LauncherChoice,
+    PerAppPreferences, ProtocolClients,
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BookmarkState {
     #[serde(default)]
@@ -124,14 +130,33 @@ pub struct PamLaunchState {
     pub entries: Vec<PamLaunchEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrayPreferences {
+    pub version: u32,
+    pub clients: ClientPreferences,
+    pub per_app: PerAppPreferences,
+    pub general: GeneralPreferences,
     #[serde(default)]
     pub favorite_app_ids: Vec<String>,
     #[serde(default)]
     pub recent_launches: Vec<RecentLaunchEntry>,
     #[serde(default)]
     pub acknowledged_dlp_detection_unix: Option<i64>,
+}
+
+impl Default for TrayPreferences {
+    fn default() -> Self {
+        Self {
+            version: crate::prefs::preferences_version(),
+            clients: ClientPreferences::default(),
+            per_app: PerAppPreferences::default(),
+            general: GeneralPreferences::default(),
+            favorite_app_ids: Vec::new(),
+            recent_launches: Vec::new(),
+            acknowledged_dlp_detection_unix: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,11 +404,13 @@ impl PamLaunchState {
 
 impl TrayPreferences {
     pub fn load_default() -> Result<Self> {
-        read_json_or_default(tray_preferences_path()?)
+        let mut prefs: Self = read_json_or_default(tray_preferences_path()?)?;
+        prefs.version = crate::prefs::preferences_version();
+        Ok(prefs)
     }
 
     pub fn save_default(&self) -> Result<()> {
-        write_json(tray_preferences_path()?, self)
+        crate::prefs::save_preferences(&tray_preferences_path()?, self)
     }
 
     pub fn is_favorite(&self, app_id: &str) -> bool {
