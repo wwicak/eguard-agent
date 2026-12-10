@@ -742,9 +742,9 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
             preferences.save_default()?;
         }
         MenuAction::DisconnectSession(session_id) => {
-            let session_snapshot = snapshot_session_cache()?;
+            // Do not block the UI thread waiting for the agent; the menu refreshes
+            // on the next tick once the session cache changes.
             queue_command(TrayCommand::Disconnect { session_id })?;
-            let _ = wait_for_session_cache_update(&session_snapshot, Duration::from_secs(8));
         }
         MenuAction::CleanupPamLaunch(checkout_id) => {
             queue_command(TrayCommand::CleanupPamLaunch { checkout_id })?;
@@ -753,9 +753,7 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
             queue_command(TrayCommand::CleanupAllPamLaunches)?;
         }
         MenuAction::DisconnectAll => {
-            let session_snapshot = snapshot_session_cache()?;
             queue_command(TrayCommand::DisconnectAll)?;
-            let _ = wait_for_session_cache_update(&session_snapshot, Duration::from_secs(8));
         }
         MenuAction::Refresh => {
             queue_command(TrayCommand::Refresh)?;
