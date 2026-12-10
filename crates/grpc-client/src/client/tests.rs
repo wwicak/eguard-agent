@@ -2294,21 +2294,41 @@ async fn send_heartbeat_grpc_reuses_cached_bookmark_version() {
         let mut guard = state.lock().expect("state lock");
         guard.heartbeat_ztna_bookmarks = Some(pb::BookmarkList {
             version: "bookmarks-v1".to_string(),
-            bookmarks: vec![pb::ApplicationBookmark {
-                app_id: "app-1".to_string(),
-                name: "Prod SSH".to_string(),
-                icon: "terminal".to_string(),
-                app_type: "ssh".to_string(),
-                description: "jump host".to_string(),
-                health_status: "healthy".to_string(),
-                launch_uri: "eguard-ztna://launch?app_id=app-1&app_type=ssh&target=host"
-                    .to_string(),
-                launcher_supported: true,
-                target_host: "host".to_string(),
-                target_port: 22,
-                display_hint: String::new(),
-                user_hint: "admin".to_string(),
-            }],
+            bookmarks: vec![
+                pb::ApplicationBookmark {
+                    app_id: "app-1".to_string(),
+                    name: "Prod SSH".to_string(),
+                    icon: "terminal".to_string(),
+                    app_type: "ssh".to_string(),
+                    description: "jump host".to_string(),
+                    health_status: "healthy".to_string(),
+                    launch_uri: "eguard-ztna://launch?app_id=app-1&app_type=ssh&target=host"
+                        .to_string(),
+                    launcher_supported: true,
+                    target_host: "host".to_string(),
+                    target_port: 22,
+                    display_hint: String::new(),
+                    user_hint: "admin".to_string(),
+                    credentials: vec![pb::BookmarkCredential {
+                        id: 42,
+                        label: "Prod root".to_string(),
+                        username: "root".to_string(),
+                        credential_type: "password".to_string(),
+                    }],
+                    policy_decision: Some("allow".to_string()),
+                    policy_reason: None,
+                },
+                pb::ApplicationBookmark {
+                    app_id: "app-2".to_string(),
+                    name: "Finance RDP".to_string(),
+                    app_type: "rdp".to_string(),
+                    target_host: "fin".to_string(),
+                    target_port: 3389,
+                    policy_decision: Some("deny".to_string()),
+                    policy_reason: Some("device not compliant".to_string()),
+                    ..Default::default()
+                },
+            ],
             generated_at_unix: 1_700_000_000,
         });
     }
@@ -2320,6 +2340,29 @@ async fn send_heartbeat_grpc_reuses_cached_bookmark_version() {
         .send_heartbeat("agent-bookmark-1", "compliant")
         .await
         .expect("first heartbeat should succeed");
+
+    let cached = client
+        .fetch_ztna_bookmarks()
+        .await
+        .expect("fetch bookmarks")
+        .expect("bookmarks cached from heartbeat");
+    assert_eq!(cached.bookmarks.len(), 2);
+    let ssh = &cached.bookmarks[0];
+    assert_eq!(
+        ssh.credentials,
+        vec![crate::types::BookmarkCredential {
+            id: 42,
+            label: "Prod root".to_string(),
+            username: "root".to_string(),
+            credential_type: "password".to_string(),
+        }]
+    );
+    assert_eq!(ssh.policy_decision.as_deref(), Some("allow"));
+    assert_eq!(ssh.policy_reason, None);
+    let rdp = &cached.bookmarks[1];
+    assert!(rdp.credentials.is_empty());
+    assert_eq!(rdp.policy_decision.as_deref(), Some("deny"));
+    assert_eq!(rdp.policy_reason.as_deref(), Some("device not compliant"));
     client
         .send_heartbeat("agent-bookmark-1", "compliant")
         .await

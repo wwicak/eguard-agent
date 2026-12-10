@@ -313,6 +313,24 @@ pub struct ZtnaBookmarkEnvelope {
     pub display_hint: String,
     #[serde(default)]
     pub user_hint: String,
+    #[serde(default)]
+    pub credentials: Vec<BookmarkCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct BookmarkCredential {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub credential_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

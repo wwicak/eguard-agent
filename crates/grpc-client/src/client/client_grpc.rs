@@ -7,11 +7,11 @@ use tracing::warn;
 
 use crate::pb;
 use crate::types::{
-    ArtifactUploadEnvelope, ArtifactUploadResult, CertificatePolicyEnvelope, CommandEnvelope,
-    ComplianceEnvelope, EnrollmentEnvelope, EnrollmentResultEnvelope, EventEnvelope,
-    FleetBaselineEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope, PolicyEnvelope,
-    ResponseEnvelope, ServerState, ThreatIntelVersionEnvelope, ZtnaBookmarkEnvelope,
-    ZtnaBookmarkListEnvelope,
+    ArtifactUploadEnvelope, ArtifactUploadResult, BookmarkCredential, CertificatePolicyEnvelope,
+    CommandEnvelope, ComplianceEnvelope, EnrollmentEnvelope, EnrollmentResultEnvelope,
+    EventEnvelope, FleetBaselineEnvelope, HeartbeatRuntimeEnvelope, InventoryEnvelope,
+    PolicyEnvelope, ResponseEnvelope, ServerState, ThreatIntelVersionEnvelope,
+    ZtnaBookmarkEnvelope, ZtnaBookmarkListEnvelope,
 };
 
 use super::{
@@ -691,6 +691,9 @@ fn bookmarks_from_pb(list: &pb::BookmarkList) -> ZtnaBookmarkListEnvelope {
                 target_port: bookmark_target_port(entry),
                 display_hint: bookmark_display_hint(entry),
                 user_hint: bookmark_user_hint(entry),
+                credentials: bookmark_credentials(entry),
+                policy_decision: bookmark_policy_decision(entry),
+                policy_reason: bookmark_policy_reason(entry),
             })
             .collect(),
     }
@@ -740,6 +743,34 @@ fn bookmark_user_hint(entry: &pb::ApplicationBookmark) -> String {
     {
         entry.user_hint.clone()
     }
+}
+
+fn bookmark_credentials(entry: &pb::ApplicationBookmark) -> Vec<BookmarkCredential> {
+    entry
+        .credentials
+        .iter()
+        .map(|cred| BookmarkCredential {
+            id: cred.id,
+            label: cred.label.clone(),
+            username: cred.username.clone(),
+            credential_type: cred.credential_type.clone(),
+        })
+        .collect()
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn bookmark_policy_decision(entry: &pb::ApplicationBookmark) -> Option<String> {
+    non_empty_trimmed(entry.policy_decision.as_deref())
+}
+
+fn bookmark_policy_reason(entry: &pb::ApplicationBookmark) -> Option<String> {
+    non_empty_trimmed(entry.policy_reason.as_deref())
 }
 
 fn map_threat_intel_response(res: pb::ThreatIntelVersion) -> Option<ThreatIntelVersionEnvelope> {
