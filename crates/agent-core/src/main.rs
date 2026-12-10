@@ -127,6 +127,10 @@ async fn run_console_with_shutdown(shutdown: ShutdownFuture) -> Result<()> {
         }
     }
 
+    // Release every active ZTNA session (tunnel + grants) and queue PAM cleanup
+    // before the process exits; otherwise stale sessions linger on the controller.
+    runtime.shutdown().await;
+
     #[cfg(target_os = "linux")]
     systemd_notifier.notify_stopping();
 
