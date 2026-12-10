@@ -206,9 +206,12 @@ impl AgentRuntime {
         } else {
             std::time::Duration::from_millis(0)
         };
+        #[cfg(target_os = "windows")]
         let polled = self
             .ebpf_engine
             .poll_once(timeout, self.config.telemetry_process_exec);
+        #[cfg(not(target_os = "windows"))]
+        let polled = self.ebpf_engine.poll_once(timeout);
         self.observe_ebpf_stats();
 
         match polled {
