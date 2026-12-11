@@ -130,6 +130,10 @@ struct PamLaunchEntry {
     started_at_unix: i64,
     #[serde(default)]
     base_url: Option<String>,
+    /// Executable launched by the tray; kept so rewriting the state file does
+    /// not drop the tray's PID-reuse guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
