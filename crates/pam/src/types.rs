@@ -7,4 +7,6 @@ pub struct SshLaunchRequest {
     pub password: Option<String>,
     pub private_key_pem: Option<String>,
     pub passphrase: Option<String>,
+    /// User-configured client executable (Settings > Clients). Overrides discovery.
+    pub client_path: Option<String>,
 }

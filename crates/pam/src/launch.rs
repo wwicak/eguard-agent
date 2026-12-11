@@ -109,11 +109,7 @@ fn launch_putty(request: &SshLaunchRequest) -> Result<Child> {
     {
         return Err(anyhow!("PuTTY cannot use the supplied PEM private key. Choose OpenSSH in Settings > Clients > SSH."));
     }
-    let putty = find_putty().ok_or_else(|| {
-        anyhow!(
-            "PuTTY client `putty.exe` not found. Install PuTTY or change Settings > Clients > SSH."
-        )
-    })?;
+    let putty = resolve_putty_executable(request.client_path.as_deref())?;
     let mut cmd = Command::new(putty);
     cmd.arg("-ssh");
     cmd.arg(request.target.trim());
@@ -130,8 +126,7 @@ fn launch_putty(request: &SshLaunchRequest) -> Result<Child> {
 }
 
 fn launch_native_ssh(request: &SshLaunchRequest) -> Result<(Child, Vec<PathBuf>)> {
-    let ssh_exe = find_in_path(&["ssh.exe"])
-        .ok_or_else(|| anyhow!("OpenSSH client `ssh.exe` not found in PATH. Install OpenSSH or change Settings > Clients > SSH."))?;
+    let ssh_exe = resolve_openssh_executable(request.client_path.as_deref())?;
     let target = match request.user.as_deref() {
         Some(user) if !user.trim().is_empty() => format!("{}@{}", user.trim(), request.target),
         _ => request.target.clone(),
@@ -340,16 +335,59 @@ fn current_windows_account_name() -> Result<String> {
     Ok(value)
 }
 
+/// A configured path (Settings > Clients) wins over discovery. A configured path
+/// that does not exist is an error: silently using another client would hide it.
+fn configured_executable(client_path: Option<&str>, label: &str) -> Result<Option<String>> {
+    let Some(path) = client_path
+        .map(|value| value.trim().trim_matches('"').trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    if std::path::Path::new(path).is_file() {
+        return Ok(Some(path.to_string()));
+    }
+    Err(anyhow!(
+        "{label} not found at `{path}`. Fix the path in Settings > Clients > SSH."
+    ))
+}
+
+fn resolve_putty_executable(client_path: Option<&str>) -> Result<String> {
+    if let Some(path) = configured_executable(client_path, "PuTTY")? {
+        return Ok(path);
+    }
+    find_putty().ok_or_else(|| {
+        anyhow!(
+            "PuTTY client `putty.exe` not found. Install PuTTY or change Settings > Clients > SSH."
+        )
+    })
+}
+
+fn resolve_openssh_executable(client_path: Option<&str>) -> Result<String> {
+    if let Some(path) = configured_executable(client_path, "OpenSSH")? {
+        return Ok(path);
+    }
+    find_in_path(&["ssh.exe"]).ok_or_else(|| {
+        anyhow!("OpenSSH client `ssh.exe` not found in PATH. Install OpenSSH or change Settings > Clients > SSH.")
+    })
+}
+
 fn find_putty() -> Option<String> {
     find_in_path(&["putty.exe"]).or_else(|| {
-        let candidates = [
-            r"C:\Program Files\PuTTY\putty.exe",
-            r"C:\Program Files (x86)\PuTTY\putty.exe",
-        ];
+        let mut candidates: Vec<PathBuf> = [
+            ("ProgramFiles", r"PuTTY\putty.exe"),
+            ("ProgramFiles(x86)", r"PuTTY\putty.exe"),
+            ("LOCALAPPDATA", r"Programs\PuTTY\putty.exe"),
+        ]
+        .iter()
+        .filter_map(|(var, rel)| std::env::var_os(var).map(|root| PathBuf::from(root).join(rel)))
+        .collect();
+        candidates.push(PathBuf::from(r"C:\Program Files\PuTTY\putty.exe"));
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\PuTTY\putty.exe"));
         candidates
-            .iter()
-            .find(|path| std::path::Path::new(path).is_file())
-            .map(|path| (*path).to_string())
+            .into_iter()
+            .find(|path| path.is_file())
+            .map(|path| path.to_string_lossy().into_owned())
     })
 }
 
@@ -449,6 +487,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve_ssh_launch_mode(&req), SshLaunchMode::BrowserHtml5);
+    }
+
+    #[test]
+    fn explicit_client_path_wins_over_discovery() {
+        let dir = std::env::temp_dir().join(format!("eguard-pam-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("my-putty.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let path = exe.to_string_lossy().into_owned();
+        assert_eq!(super::resolve_putty_executable(Some(&path)).unwrap(), path);
+        assert_eq!(
+            super::resolve_openssh_executable(Some(&format!(" \"{path}\" "))).unwrap(),
+            path
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_explicit_client_path_errors_with_the_path() {
+        let missing = "/nonexistent/eguard/putty.exe";
+        let err = super::resolve_putty_executable(Some(missing))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(missing), "{err}");
+        assert!(err.contains("PuTTY not found at"), "{err}");
+        assert!(err.contains("Settings > Clients > SSH"), "{err}");
+        let err = super::resolve_openssh_executable(Some(missing))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(missing), "{err}");
+    }
+
+    #[test]
+    fn no_client_path_keeps_discovery_behaviour() {
+        assert_eq!(
+            super::resolve_putty_executable(None).ok(),
+            super::find_putty()
+        );
+        assert_eq!(
+            super::resolve_putty_executable(Some("  ")).ok(),
+            super::find_putty()
+        );
+        assert_eq!(
+            super::resolve_openssh_executable(None).ok(),
+            super::find_in_path(&["ssh.exe"])
+        );
     }
 
     #[test]
