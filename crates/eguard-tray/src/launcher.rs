@@ -174,12 +174,12 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
                     request.launcher = entry.launcher.clone();
                     let _ = clear_launch_request_entry(&entry.app_id);
                     if let Err(err) = launch_launch_request_with_session_fallback(&request) {
-                        let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+                        record_launch_failure(
                             &entry.app_id,
                             &entry.target,
                             entry.launcher.as_deref(),
-                            err.to_string(),
-                        ));
+                            &err,
+                        );
                     }
                 }
             }
@@ -191,12 +191,13 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
                     .unwrap_or(checkout_status.status.as_str())
                     .trim()
                     .to_string();
-                let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+                // The tunnel was opened while the request waited; close it.
+                record_launch_failure(
                     &entry.app_id,
                     &entry.target,
                     entry.launcher.as_deref(),
-                    format!("Request {}", label),
-                ));
+                    &anyhow!("Request {}", label),
+                );
             }
             _ => {}
         }
