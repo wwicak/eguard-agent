@@ -188,6 +188,45 @@ fn validate_preferences_rejects_bad_custom_clients() {
 }
 
 #[test]
+fn validate_preferences_checks_builtin_client_paths() {
+    let mut prefs = TrayPreferences::default();
+    prefs
+        .clients
+        .ssh
+        .paths
+        .insert("putty".into(), r"D:\Tools\putty.exe".into());
+    prefs
+        .clients
+        .vnc
+        .paths
+        .insert("vncviewer".into(), r"C:\VNC\vncviewer.exe".into());
+    assert!(validate_preferences(&prefs).is_ok());
+    prefs.clients.ssh.paths.insert("putty".into(), "  \"\" ".into());
+    assert!(validate_preferences(&prefs)
+        .unwrap_err()
+        .to_string()
+        .contains("empty"));
+    prefs.clients.ssh.paths.clear();
+    prefs
+        .clients
+        .rdp
+        .paths
+        .insert("putty".into(), r"C:\putty.exe".into());
+    assert!(validate_preferences(&prefs)
+        .unwrap_err()
+        .to_string()
+        .contains("not a built-in"));
+}
+
+#[test]
+fn vnc_has_vncviewer_builtin() {
+    assert_eq!(builtin_launchers("vnc"), ["vncviewer"]);
+    let mut prefs = TrayPreferences::default();
+    prefs.clients.vnc.default = "vncviewer".into();
+    assert!(validate_preferences(&prefs).is_ok());
+}
+
+#[test]
 fn server_endpoint_parsing() {
     assert_eq!(
         parse_server_endpoint("10.0.0.1:50052"),
