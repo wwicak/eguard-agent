@@ -354,6 +354,8 @@ pub struct AgentRuntime {
     pub(super) ztna_client: Option<TunnelClient>,
     pub(super) ztna_last_outcome: Option<String>,
     pub(super) tray_bookmark_refresh_pending: bool,
+    /// Last time local ZTNA sessions were compared with the controller list.
+    pub(super) ztna_controller_reconcile_at: Option<i64>,
 }
 
 impl AgentRuntime {
@@ -789,6 +791,7 @@ impl AgentRuntime {
             ztna_client,
             ztna_last_outcome: None,
             tray_bookmark_refresh_pending: false,
+            ztna_controller_reconcile_at: None,
         };
 
         if let Err(err) = runtime.ensure_ztna_wireguard_identity() {
