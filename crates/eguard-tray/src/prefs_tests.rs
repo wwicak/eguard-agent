@@ -233,6 +233,40 @@ fn resolution_normalizes_protocol_and_rejects_cross_protocol_or_invalid_choices(
     );
 }
 
+#[test]
+fn builtin_paths_round_trip_and_resolve() {
+    let legacy: TrayPreferences =
+        serde_json::from_str(r#"{"clients":{"ssh":{"default":"putty"}}}"#).unwrap();
+    assert!(legacy.clients.ssh.paths.is_empty());
+
+    let mut prefs = TrayPreferences::default();
+    prefs
+        .clients
+        .ssh
+        .paths
+        .insert("putty".into(), r#" "D:\Tools\putty.exe" "#.into());
+    prefs.clients.rdp.paths.insert("mstsc".into(), "   ".into());
+    let json = serde_json::to_value(&prefs).unwrap();
+    let copy: TrayPreferences = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        copy.clients.builtin_path("ssh", "putty").as_deref(),
+        Some(r"D:\Tools\putty.exe")
+    );
+    assert_eq!(copy.clients.builtin_path("SSH", "openssh"), None);
+    assert_eq!(copy.clients.builtin_path("rdp", "mstsc"), None);
+    assert_eq!(copy.clients.builtin_path("telnet", "putty"), None);
+}
+
+#[test]
+fn vnc_builtin_resolves() {
+    let mut prefs = TrayPreferences::default();
+    prefs.clients.vnc.default = "vncviewer".into();
+    assert_eq!(
+        resolve_launcher(&prefs, "vnc", "lab"),
+        LauncherChoice::BuiltIn("vncviewer")
+    );
+}
+
 #[cfg(not(target_os = "windows"))]
 #[test]
 fn non_windows_detection_is_empty() {

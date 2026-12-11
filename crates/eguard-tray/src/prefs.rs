@@ -18,6 +18,8 @@ pub struct CustomClient {
 pub struct ProtocolClients {
     pub default: String,
     pub custom: Vec<CustomClient>,
+    /// Optional executable override per built-in client id (e.g. `putty`).
+    pub paths: BTreeMap<String, String>,
 }
 
 impl Default for ProtocolClients {
@@ -25,7 +27,46 @@ impl Default for ProtocolClients {
         Self {
             default: "auto".into(),
             custom: Vec::new(),
+            paths: BTreeMap::new(),
         }
+    }
+}
+
+impl ProtocolClients {
+    /// User-configured executable for a built-in client, if one is set.
+    pub fn configured_path(&self, builtin_id: &str) -> Option<String> {
+        self.paths
+            .get(builtin_id)
+            .map(|path| path.trim().trim_matches('"').trim().to_string())
+            .filter(|path| !path.is_empty())
+    }
+}
+
+/// Built-in launcher ids per protocol (normalized: `http`/`https` map to web).
+pub fn builtin_launcher_ids(proto: &str) -> &'static [&'static str] {
+    match proto.trim().to_ascii_lowercase().as_str() {
+        "ssh" => &["putty", "openssh", "html5"],
+        "rdp" => &["mstsc"],
+        "vnc" => &["vncviewer"],
+        "http" | "https" | "web" => &["system"],
+        _ => &[],
+    }
+}
+
+impl ClientPreferences {
+    pub fn for_proto(&self, proto: &str) -> Option<&ProtocolClients> {
+        match proto.trim().to_ascii_lowercase().as_str() {
+            "ssh" => Some(&self.ssh),
+            "rdp" => Some(&self.rdp),
+            "vnc" => Some(&self.vnc),
+            "http" | "https" | "web" => Some(&self.web),
+            _ => None,
+        }
+    }
+
+    /// Configured executable path for `builtin_id` of `proto`.
+    pub fn builtin_path(&self, proto: &str, builtin_id: &str) -> Option<String> {
+        self.for_proto(proto)?.configured_path(builtin_id)
     }
 }
 
@@ -98,14 +139,10 @@ pub fn resolve_launcher(
     app_type: &str,
     app_id: &str,
 ) -> LauncherChoice {
-    let proto = app_type.trim().to_ascii_lowercase();
-    let (clients, builtins): (&ProtocolClients, &[&'static str]) = match proto.as_str() {
-        "ssh" => (&prefs.clients.ssh, &["putty", "openssh", "html5"]),
-        "rdp" => (&prefs.clients.rdp, &["mstsc"]),
-        "vnc" => (&prefs.clients.vnc, &[]),
-        "http" | "https" | "web" => (&prefs.clients.web, &["system"]),
-        _ => return LauncherChoice::Auto,
+    let Some(clients) = prefs.clients.for_proto(app_type) else {
+        return LauncherChoice::Auto;
     };
+    let builtins = builtin_launcher_ids(app_type);
     let parse = |choice: &str| {
         let choice = choice.trim();
         if choice == "auto" {

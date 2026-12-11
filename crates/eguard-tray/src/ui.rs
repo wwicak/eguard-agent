@@ -16,9 +16,11 @@ use wry::{WebView, WebViewBuilder};
 
 use crate::app::{set_tray_autostart, uninstall_agent_with_token};
 use crate::launcher::{
-    cleanup_pam_launch, launch_bookmark, launch_launch_request_with_session_fallback,
+    cleanup_pam_launch, disconnect_session, launch_bookmark,
+    launch_launch_request_with_session_fallback, record_launch_failure,
 };
 use crate::protocol::LaunchRequest;
+use crate::session_lifecycle::{is_pending_approval_error, pam_session_id};
 use crate::state::{
     bookmark_cache_path, clear_launch_request_entry, command_queue_path, detect_installed_clients,
     dlp_state_path, launch_request_state_path, pam_launch_state_path, render_args,
@@ -45,6 +47,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 static LAST_ACTION: Mutex<Option<ActionResult>> = Mutex::new(None);
 static DETECTED_CLIENTS: Mutex<Option<Vec<DetectedClient>>> = Mutex::new(None);
 static CONNECTION_TEST: Mutex<Option<ConnectionTest>> = Mutex::new(None);
+static BROWSE_RESULT: Mutex<Option<BrowseResult>> = Mutex::new(None);
+/// Manager window handle, used as the owner of the file-open dialog.
+static MANAGER_HWND: Mutex<Option<isize>> = Mutex::new(None);
 
 pub fn open_management_window() -> Result<()> {
     let event_loop = EventLoopBuilder::<String>::with_user_event().build();
@@ -54,6 +59,10 @@ pub fn open_management_window() -> Result<()> {
         .with_inner_size(tao::dpi::LogicalSize::new(1040.0, 720.0))
         .build(&event_loop)
         .context("create ZTNA manager window")?;
+    {
+        use tao::platform::windows::WindowExtWindows;
+        *lock(&MANAGER_HWND) = Some(window.hwnd());
+    }
 
     // WebView2 writes its user-data folder next to the executable by default
     // (C:\Program Files\eGuard), which an unelevated user cannot write to, so the
@@ -152,6 +161,7 @@ fn dispatch_ipc(request: UiRequest) -> Result<Option<String>> {
             return Ok(Some("Connection test started.".to_string()));
         }
         UiRequest::ExportLogs => return export_logs().map(Some),
+        UiRequest::BrowseExecutable { proto, client } => browse_executable(proto, client)?,
         other => dispatch_legacy_ipc(other)?,
     }
     Ok(None)
@@ -216,16 +226,26 @@ fn test_client(proto: &str, launcher: &str) -> Result<Option<String>> {
             proto.to_ascii_uppercase()
         ))),
         LauncherChoice::BuiltIn(id) => {
+            if matches!(id, "html5" | "system") {
+                return Ok(Some(format!("Built-in `{id}` is available.")));
+            }
+            // A configured path wins over detection, exactly like a launch.
+            if let Some(path) = preferences.clients.builtin_path(proto, id) {
+                let resolved = resolve_executable(&path).with_context(|| {
+                    format!("configured `{id}` executable `{path}` was not found")
+                })?;
+                spawn_detached(&resolved, &[])?;
+                return Ok(Some(format!("Launched {id} ({}).", resolved.display())));
+            }
             let found = detect_installed_clients()
                 .into_iter()
                 .find(|client| client.proto == proto && client.id == id);
-            match (id, found) {
-                ("html5", _) | ("system", _) => Ok(Some(format!("Built-in `{id}` is available."))),
-                (_, Some(client)) => {
+            match found {
+                Some(client) => {
                     spawn_detached(Path::new(&client.path), &[])?;
                     Ok(Some(format!("Launched {} ({}).", client.name, client.path)))
                 }
-                (_, None) => Err(anyhow::anyhow!(
+                None => Err(anyhow::anyhow!(
                     "built-in client `{id}` was not found on this device"
                 )),
             }
@@ -355,15 +375,10 @@ fn report_launch_outcome(
         }
         Err(err) => {
             let message = err.to_string();
-            if !message.to_ascii_lowercase().contains("pending approval") {
-                let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
-                    app_id,
-                    target,
-                    launcher,
-                    message.clone(),
-                ));
+            if !is_pending_approval_error(&message) {
                 error!(app_id, error = %message, "manager launch failed");
             }
+            record_launch_failure(app_id, target, launcher, err);
             notify_toast(launch_outcome_toast(app_name, Err(&message)));
         }
     }
@@ -581,6 +596,63 @@ fn wireguard_handshakes() -> Result<Vec<(String, Option<i64>)>> {
     }
 }
 
+/// Modal "Open" dialog for a client executable. Cancelling is not an error.
+fn browse_executable(proto: String, client: String) -> Result<()> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = format!(
+        "Select {} client executable\0",
+        normalize_proto(&proto).to_ascii_uppercase()
+    )
+    .encode_utf16()
+    .collect();
+    let mut file = [0u16; 1024];
+    let owner = lock(&MANAGER_HWND)
+        .map(|hwnd| HWND(hwnd as *mut _))
+        .unwrap_or_default();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return Ok(());
+    }
+    let len = file
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(file.len());
+    let path = String::from_utf16_lossy(&file[..len]);
+    if path.trim().is_empty() {
+        return Ok(());
+    }
+    *lock(&BROWSE_RESULT) = Some(BrowseResult {
+        proto,
+        client,
+        path,
+        at_unix: now_unix(),
+    });
+    Ok(())
+}
+
 fn export_logs() -> Result<String> {
     let desktop = dirs::desktop_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Desktop")))
@@ -661,38 +733,20 @@ fn queue_open_app(app_id: &str) -> Result<()> {
     })?;
     match launch_bookmark(bookmark) {
         Ok(()) => Ok(()),
-        Err(err)
-            if err
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("pending approval") =>
-        {
-            Ok(())
+        Err(err) => {
+            record_launch_failure(app_id, target, None, &err);
+            if is_pending_approval_error(&err.to_string()) {
+                Ok(())
+            } else {
+                Err(err)
+            }
         }
-        Err(err) => Err(err),
     }
 }
 
 fn retry_open_app(app_id: &str) -> Result<()> {
     let _ = clear_launch_request_entry(app_id);
     queue_open_app(app_id)
-}
-
-fn disconnect_session(session_id: &str) -> Result<()> {
-    if let Some(checkout_id) = session_id
-        .strip_prefix("pam-")
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value > 0)
-    {
-        info!(
-            checkout_id,
-            "disconnecting PAM application session from manager"
-        );
-        return cleanup_pam_launch(checkout_id);
-    }
-    queue_command(TrayCommand::Disconnect {
-        session_id: session_id.to_string(),
-    })
 }
 
 fn acknowledge_dlp(detected_at_unix: i64) -> Result<()> {
@@ -762,6 +816,10 @@ enum UiRequest {
     },
     TestConnection,
     ExportLogs,
+    BrowseExecutable {
+        proto: String,
+        client: String,
+    },
 }
 
 impl UiRequest {
@@ -775,6 +833,7 @@ impl UiRequest {
             UiRequest::SetFavorite { .. } => "set_favorite",
             UiRequest::TestConnection => "test_connection",
             UiRequest::ExportLogs => "export_logs",
+            UiRequest::BrowseExecutable { .. } => "browse_executable",
             _ => return None,
         })
     }
@@ -785,6 +844,15 @@ struct ActionResult {
     kind: String,
     ok: bool,
     message: String,
+    at_unix: i64,
+}
+
+/// File picked with Browse…; the page applies it once (keyed by `at_unix`).
+#[derive(Debug, Clone, Serialize)]
+struct BrowseResult {
+    proto: String,
+    client: String,
+    path: String,
     at_unix: i64,
 }
 
@@ -834,6 +902,7 @@ struct UiState {
     detected_clients: Vec<DetectedClient>,
     connection_test: Option<ConnectionTest>,
     last_action: Option<ActionResult>,
+    browse_result: Option<BrowseResult>,
     pending_requests: Vec<LaunchRequestEntry>,
     command_queue_depth: usize,
     dlp: DlpState,
@@ -983,6 +1052,7 @@ fn load_ui_state() -> UiState {
         detected_clients: lock(&DETECTED_CLIENTS).clone().unwrap_or_default(),
         connection_test: lock(&CONNECTION_TEST).clone(),
         last_action: lock(&LAST_ACTION).clone(),
+        browse_result: lock(&BROWSE_RESULT).clone(),
         pending_requests,
         command_queue_depth,
         dlp,
@@ -1009,7 +1079,7 @@ fn add_pam_launch_sessions(
             .iter()
             .find(|bookmark| bookmark.app_id == entry.app_id);
         sessions.push(SessionEntry {
-            session_id: format!("pam-{}", entry.checkout_id),
+            session_id: pam_session_id(entry.checkout_id),
             app_id: entry.app_id.clone(),
             app_name: bookmark
                 .map(|bookmark| bookmark.name.clone())

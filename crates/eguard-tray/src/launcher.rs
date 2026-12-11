@@ -18,11 +18,17 @@ use tracing::{info, warn};
 
 use crate::app::open_external_url;
 use crate::prefs::{self, ArgContext, CustomClient, LauncherChoice};
+use crate::process::probe_launch;
 use crate::protocol::LaunchRequest;
+use crate::session_lifecycle::{
+    app_has_other_live_launch, dead_launches, is_pending_approval_error, may_terminate_image,
+    plan_disconnect,
+};
 use crate::state::TrayPreferences;
 use crate::state::{
-    clear_launch_request_entry, upsert_launch_request_entry, BookmarkEntry, BookmarkState,
-    LaunchRequestEntry, LaunchRequestState, PamLaunchEntry, PamLaunchState, SessionState,
+    clear_launch_request_entry, queue_tray_command, upsert_launch_request_entry, BookmarkEntry,
+    BookmarkState, LaunchRequestEntry, LaunchRequestState, PamLaunchEntry, PamLaunchState,
+    SessionState, TrayCommand,
 };
 
 #[cfg(target_os = "windows")]
@@ -168,12 +174,12 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
                     request.launcher = entry.launcher.clone();
                     let _ = clear_launch_request_entry(&entry.app_id);
                     if let Err(err) = launch_launch_request_with_session_fallback(&request) {
-                        let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+                        record_launch_failure(
                             &entry.app_id,
                             &entry.target,
                             entry.launcher.as_deref(),
-                            err.to_string(),
-                        ));
+                            &err,
+                        );
                     }
                 }
             }
@@ -185,12 +191,13 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
                     .unwrap_or(checkout_status.status.as_str())
                     .trim()
                     .to_string();
-                let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+                // The tunnel was opened while the request waited; close it.
+                record_launch_failure(
                     &entry.app_id,
                     &entry.target,
                     entry.launcher.as_deref(),
-                    format!("Request {}", label),
-                ));
+                    &anyhow!("Request {}", label),
+                );
             }
             _ => {}
         }
@@ -208,6 +215,132 @@ pub fn cleanup_all_pam_launches() -> Result<()> {
 
 pub fn reconcile_pam_launches_on_startup() -> Result<()> {
     cleanup_all_pam_launches_with_reason(Some("startup_recovery_cleanup"))
+}
+
+/// Disconnect one session row: clean up every local PAM launch of its
+/// application and close the application's tunnel. Falls back to the legacy
+/// per-session command only when the application cannot be resolved.
+pub fn disconnect_session(session_id: &str) -> Result<()> {
+    let sessions = SessionState::load_default().unwrap_or_default().sessions;
+    let launches = PamLaunchState::load_default().unwrap_or_default().entries;
+    let plan = plan_disconnect(session_id, &sessions, &launches);
+    info!(session_id, plan = ?plan, "disconnecting session");
+    for checkout_id in &plan.checkout_ids {
+        if let Err(err) = cleanup_pam_launch(*checkout_id) {
+            warn!(checkout_id, error = %err, "PAM cleanup during disconnect failed");
+        }
+    }
+    if let Some(app_id) = plan.app_id {
+        return queue_tray_command(TrayCommand::CloseApp { app_id });
+    }
+    match plan.fallback_session_id {
+        Some(session_id) => queue_tray_command(TrayCommand::Disconnect { session_id }),
+        None => Ok(()),
+    }
+}
+
+/// Bookkeeping after a launch failed. A pending approval is not a failure.
+/// Otherwise mark the launch request failed and release the tunnel that was
+/// requested for it, unless a live PAM launch of the same app still uses it.
+pub fn record_launch_failure(
+    app_id: &str,
+    target: &str,
+    launcher: Option<&str>,
+    error: &anyhow::Error,
+) {
+    let message = format!("{error:#}");
+    if is_pending_approval_error(&message) {
+        return;
+    }
+    let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+        app_id, target, launcher, message,
+    ));
+    let launches = PamLaunchState::load_default().unwrap_or_default().entries;
+    if app_has_other_live_launch(&launches, app_id, &[], probe_launch) {
+        return;
+    }
+    if let Err(err) = queue_tray_command(TrayCommand::CloseApp {
+        app_id: app_id.to_string(),
+    }) {
+        warn!(app_id, error = %err, "queue CloseApp after failed launch failed");
+    }
+}
+
+/// Reap recorded PAM launches whose client process is gone (e.g. the watcher
+/// thread died with an earlier tray instance). Returns the number reaped.
+pub fn prune_exited_pam_launches() -> usize {
+    let entries = PamLaunchState::load_default().unwrap_or_default().entries;
+    let dead = dead_launches(&entries, probe_launch);
+    if dead.is_empty() {
+        return 0;
+    }
+    for entry in &dead {
+        remove_launch_artifacts(entry);
+    }
+    let ids: Vec<i64> = dead.iter().map(|entry| entry.checkout_id).collect();
+    let released = release_pam_launches(&ids);
+    let checkins: Vec<(String, i64)> = released
+        .iter()
+        .filter_map(|entry| Some((entry.base_url.clone()?, entry.checkout_id)))
+        .collect();
+    if !checkins.is_empty() {
+        let spawned = thread::Builder::new()
+            .name("pam-exit-checkin".into())
+            .spawn(move || {
+                for (base_url, checkout_id) in checkins {
+                    pam_checkin(base_url, checkout_id, "client_exited");
+                }
+            });
+        if let Err(err) = spawned {
+            warn!(error = %err, "spawn PAM checkin thread failed");
+        }
+    }
+    info!(count = released.len(), "pruned exited PAM launches");
+    released.len()
+}
+
+/// Remove finished launches from the state file and close each affected
+/// application's tunnel when no other live launch of it remains. Returns the
+/// entries actually removed by this call, so the exit watcher and the periodic
+/// prune never both check the same credential in.
+fn release_pam_launches(checkout_ids: &[i64]) -> Vec<PamLaunchEntry> {
+    let Ok(mut state) = PamLaunchState::load_default() else {
+        return Vec::new();
+    };
+    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.entries)
+        .into_iter()
+        .partition(|entry| checkout_ids.contains(&entry.checkout_id));
+    state.entries = kept;
+    if removed.is_empty() {
+        return removed;
+    }
+    if let Err(err) = state.save_default() {
+        warn!(error = %err, "save PAM launch state failed");
+    }
+    let mut apps: Vec<&str> = removed.iter().map(|entry| entry.app_id.as_str()).collect();
+    apps.sort_unstable();
+    apps.dedup();
+    for app_id in apps.into_iter().filter(|app| !app.trim().is_empty()) {
+        if app_has_other_live_launch(&state.entries, app_id, &[], probe_launch) {
+            continue;
+        }
+        info!(app_id, "last PAM client exited; closing application tunnel");
+        if let Err(err) = queue_tray_command(TrayCommand::CloseApp {
+            app_id: app_id.to_string(),
+        }) {
+            warn!(app_id, error = %err, "queue CloseApp after client exit failed");
+        }
+    }
+    removed
+}
+
+fn pam_checkin(base_url: String, checkout_id: i64, reason: &str) {
+    let Ok(client) = PamHttpClient::new(base_url) else {
+        return;
+    };
+    if let Err(err) = block_on_any(client.checkin(checkout_id, Some(reason))) {
+        warn!(checkout_id, error = %err, "pam checkin failed");
+    }
 }
 
 fn cleanup_pam_launch_with_reason(checkout_id: i64, reason: Option<&str>) -> Result<()> {
@@ -362,6 +495,7 @@ fn launch_custom(request: &LaunchRequest, client: &CustomClient) -> Result<()> {
             &request.target,
             &cleanup_paths,
             Some(&state.base_url),
+            Some(&executable.to_string_lossy()),
         )
     } else {
         Ok(())
@@ -375,9 +509,8 @@ fn launch_custom(request: &LaunchRequest, client: &CustomClient) -> Result<()> {
         }
         let _ = child.wait();
         if let Some((base_url, checkout_id)) = checkout {
-            clear_pam_launch(checkout_id);
-            if let Ok(client) = PamHttpClient::new(base_url) {
-                let _ = block_on_any(client.checkin(checkout_id, Some("custom_client_exit")));
+            if !release_pam_launches(&[checkout_id]).is_empty() {
+                pam_checkin(base_url, checkout_id, "custom_client_exit");
             }
         }
     });
@@ -394,6 +527,38 @@ fn resolve_custom_executable(path: &str) -> Result<std::path::PathBuf> {
     executable.ok_or_else(|| {
         anyhow!("Custom client executable not found. Check its path in Settings > Clients.")
     })
+}
+
+/// Configured executable for the built-in SSH client pam will start.
+fn configured_ssh_client_path(request: &SshLaunchRequest) -> Option<String> {
+    let id = match pam::launch::resolve_ssh_launch_mode(request) {
+        pam::SshLaunchMode::Putty => "putty",
+        pam::SshLaunchMode::NativeSsh => "openssh",
+        pam::SshLaunchMode::BrowserHtml5 => return None,
+    };
+    TrayPreferences::load_default()
+        .unwrap_or_default()
+        .clients
+        .builtin_path("ssh", id)
+}
+
+/// A configured built-in client path must exist; a typo is reported instead
+/// of silently starting a different client.
+fn configured_builtin_executable(proto: &str, id: &str, label: &str) -> Result<Option<String>> {
+    let Some(path) = TrayPreferences::load_default()
+        .unwrap_or_default()
+        .clients
+        .builtin_path(proto, id)
+    else {
+        return Ok(None);
+    };
+    if std::path::Path::new(&path).is_file() {
+        return Ok(Some(path));
+    }
+    Err(anyhow!(
+        "{label} not found at `{path}`. Fix the path in Settings > Clients > {}.",
+        proto.to_ascii_uppercase()
+    ))
 }
 
 fn normalized_app_type(value: &str) -> String {
@@ -420,7 +585,7 @@ fn launch_ssh(request: &LaunchRequest) -> Result<()> {
         .as_ref()
         .map(|value| value.username.clone())
         .or_else(|| request.user.clone());
-    let outcome = launch_ssh_request(&SshLaunchRequest {
+    let mut ssh_request = SshLaunchRequest {
         target: request.target.clone(),
         port: request.port,
         user: effective_user,
@@ -443,7 +608,10 @@ fn launch_ssh(request: &LaunchRequest) -> Result<()> {
                 .as_ref()
                 .map(|secret| secret.expose().to_string())
         }),
-    })?;
+        client_path: None,
+    };
+    ssh_request.client_path = configured_ssh_client_path(&ssh_request);
+    let outcome = launch_ssh_request(&ssh_request)?;
     info!(app_id = %request.app_id, target = %request.target, launched_child = outcome.child.as_ref().map(|child| child.id()), "SSH launch completed locally");
     if let Some(state) = checked_out {
         if let Some(child) = outcome.child {
@@ -460,6 +628,7 @@ fn launch_ssh(request: &LaunchRequest) -> Result<()> {
                 &request.target,
                 &cleanup_paths,
                 Some(&state.base_url),
+                ssh_request.client_path.as_deref(),
             )?;
             spawn_ssh_checkin_watcher(
                 state.base_url,
@@ -509,6 +678,10 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
                     }),
                     private_key_pem: None,
                     passphrase: None,
+                    client_path: TrayPreferences::load_default()
+                        .unwrap_or_default()
+                        .clients
+                        .builtin_path("ssh", "putty"),
                 })
                 .map(|_| ())
             };
@@ -725,12 +898,8 @@ fn spawn_ssh_checkin_watcher(
         for path in cleanup_paths {
             let _ = std::fs::remove_file(path);
         }
-        clear_pam_launch(checkout_id);
-        let Ok(client) = PamHttpClient::new(base_url) else {
-            return;
-        };
-        if let Ok(runtime) = tokio::runtime::Runtime::new() {
-            let _ = runtime.block_on(client.checkin(checkout_id, Some("ssh_client_exit")));
+        if !release_pam_launches(&[checkout_id]).is_empty() {
+            pam_checkin(base_url, checkout_id, "ssh_client_exit");
         }
     });
 }
@@ -888,9 +1057,9 @@ fn launch_rdp_proxy_session(request: &LaunchRequest, session: &BastionSessionRec
     }
     apply_cmdkey_rdp_credential(&proxy_request, &rdp_username, &rdp_password)?;
     let temp_rdp_path = write_temp_rdp_file(&proxy_request, &rdp_username)?;
-    let mstsc = find_in_path(&["mstsc.exe"])
-        .or_else(|| Some(String::from(r"C:\Windows\System32\mstsc.exe")))
-        .ok_or_else(|| anyhow!("`mstsc.exe` not available"))?;
+    let mstsc = configured_builtin_executable("rdp", "mstsc", "Remote Desktop")?
+        .or_else(|| find_in_path(&["mstsc.exe"]))
+        .unwrap_or_else(|| String::from(r"C:\Windows\System32\mstsc.exe"));
     let mut cmd = Command::new(mstsc);
     cmd.arg(&temp_rdp_path);
     let child = spawn_detached_child(cmd, "rdp-bastion-proxy")?;
@@ -924,9 +1093,9 @@ fn launch_rdp_assisted_direct_bastion(
     request: &LaunchRequest,
     session: &BastionSessionRecord,
 ) -> Result<()> {
-    let mstsc = find_in_path(&["mstsc.exe"])
-        .or_else(|| Some(String::from(r"C:\Windows\System32\mstsc.exe")))
-        .ok_or_else(|| anyhow!("`mstsc.exe` not available"))?;
+    let mstsc = configured_builtin_executable("rdp", "mstsc", "Remote Desktop")?
+        .or_else(|| find_in_path(&["mstsc.exe"]))
+        .unwrap_or_else(|| String::from(r"C:\Windows\System32\mstsc.exe"));
     let checked_out = maybe_checkout_rdp_password(request)?;
     let mut temp_rdp_path = None;
     if let Some(state) = checked_out.as_ref() {
@@ -978,7 +1147,10 @@ fn launch_rdp_assisted_direct_bastion(
 
 fn launch_rdp(request: &LaunchRequest) -> Result<()> {
     let forced = request.launcher.as_deref() == Some("mstsc");
-    let mstsc = find_in_path(&["mstsc.exe"])
+    let configured = configured_builtin_executable("rdp", "mstsc", "Remote Desktop")?;
+    let mstsc = configured
+        .clone()
+        .or_else(|| find_in_path(&["mstsc.exe"]))
         .or_else(|| {
             let path = std::env::var_os("SystemRoot")
                 .map(std::path::PathBuf::from)
@@ -1030,6 +1202,7 @@ fn launch_rdp(request: &LaunchRequest) -> Result<()> {
             &request.target,
             &cleanup_paths,
             Some(&state.base_url),
+            configured.as_deref(),
         )?;
         spawn_rdp_checkin_watcher(
             state.base_url,
@@ -1043,9 +1216,11 @@ fn launch_rdp(request: &LaunchRequest) -> Result<()> {
 }
 
 fn launch_vnc(request: &LaunchRequest) -> Result<()> {
-    let viewer = find_in_path(&["vncviewer.exe", "tvnviewer.exe"]).ok_or_else(|| {
-        anyhow!("no supported VNC viewer found (`vncviewer.exe`/`tvnviewer.exe`)")
-    })?;
+    let viewer = configured_builtin_executable("vnc", "vncviewer", "VNC Viewer")?
+        .or_else(|| find_in_path(&["vncviewer.exe", "tvnviewer.exe"]))
+        .ok_or_else(|| {
+            anyhow!("No VNC viewer found (`vncviewer.exe`/`tvnviewer.exe`). Install one or set its path in Settings > Clients > VNC.")
+        })?;
     let mut cmd = Command::new(viewer);
     cmd.arg(format!(
         "{}:{}",
@@ -1153,12 +1328,8 @@ fn spawn_rdp_checkin_watcher(
             let _ = std::fs::remove_file(path);
         }
         delete_cmdkey_rdp_credential(&target_host);
-        clear_pam_launch(checkout_id);
-        let Ok(client) = PamHttpClient::new(base_url) else {
-            return;
-        };
-        if let Ok(runtime) = tokio::runtime::Runtime::new() {
-            let _ = runtime.block_on(client.checkin(checkout_id, Some("rdp_client_exit")));
+        if !release_pam_launches(&[checkout_id]).is_empty() {
+            pam_checkin(base_url, checkout_id, "rdp_client_exit");
         }
     });
 }
@@ -1178,12 +1349,8 @@ fn spawn_rdp_bastion_checkin_watcher(
             let _ = std::fs::remove_file(path);
         }
         delete_cmdkey_rdp_credential(&target_host);
-        clear_pam_launch(checkout_id);
-        if let Ok(client) = PamHttpClient::new(checkout_base_url) {
-            if let Ok(runtime) = tokio::runtime::Runtime::new() {
-                let _ =
-                    runtime.block_on(client.checkin(checkout_id, Some("rdp_bastion_client_exit")));
-            }
+        if !release_pam_launches(&[checkout_id]).is_empty() {
+            pam_checkin(checkout_base_url, checkout_id, "rdp_bastion_client_exit");
         }
         close_bastion_session_async(server_base_url, bastion_session_id);
     });
@@ -1221,15 +1388,8 @@ fn first_non_empty_string(primary: &str, fallback: &str) -> String {
 }
 
 fn force_cleanup_entry(entry: &PamLaunchEntry, reason: Option<&str>) {
-    if let Some(pid) = entry.process_id {
-        terminate_process(pid);
-    }
-    for path in &entry.cleanup_paths {
-        let _ = std::fs::remove_file(path);
-    }
-    if entry.launcher_kind.eq_ignore_ascii_case("rdp") {
-        delete_cmdkey_rdp_credential(&entry.target_host);
-    }
+    terminate_launch_process(entry);
+    remove_launch_artifacts(entry);
     if let Some(base_url) = entry.base_url.as_deref() {
         if let Ok(client) = PamHttpClient::new(base_url.to_string()) {
             let result = block_on_any(client.checkin(entry.checkout_id, reason));
@@ -1240,7 +1400,31 @@ fn force_cleanup_entry(entry: &PamLaunchEntry, reason: Option<&str>) {
     }
 }
 
-fn terminate_process(pid: u32) {
+/// Temp secret files and the RDP credential a launch left behind.
+fn remove_launch_artifacts(entry: &PamLaunchEntry) {
+    for path in &entry.cleanup_paths {
+        let _ = std::fs::remove_file(path);
+    }
+    if entry.launcher_kind.eq_ignore_ascii_case("rdp") {
+        delete_cmdkey_rdp_credential(&entry.target_host);
+    }
+}
+
+/// Kill the recorded client, but only if that PID is still alive and still
+/// runs a client this tray launches: PIDs are recycled, and a stale entry
+/// (e.g. after reboot) must never take down an unrelated process tree.
+fn terminate_launch_process(entry: &PamLaunchEntry) {
+    let Some(pid) = entry.process_id else {
+        return;
+    };
+    if !crate::process::process_alive(pid) {
+        return;
+    }
+    let image = crate::process::process_image_path(pid);
+    if !may_terminate_image(image.as_deref(), entry.client_exe.as_deref()) {
+        warn!(checkout_id = entry.checkout_id, pid, image = ?image, "not terminating PID: it no longer runs the launched client");
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         let mut cmd = Command::new("taskkill");
@@ -1258,6 +1442,7 @@ fn record_pam_launch(
     target_host: &str,
     cleanup_paths: &[String],
     base_url: Option<&str>,
+    client_exe: Option<&str>,
 ) -> Result<()> {
     let mut state = PamLaunchState::load_default()?;
     state
@@ -1275,21 +1460,12 @@ fn record_pam_launch(
             .unwrap_or_default()
             .as_secs() as i64,
         base_url: base_url.map(|value| value.to_string()),
+        client_exe: client_exe
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     });
     state.save_default()
-}
-
-fn clear_pam_launch(checkout_id: i64) {
-    let Ok(mut state) = PamLaunchState::load_default() else {
-        return;
-    };
-    let before = state.entries.len();
-    state
-        .entries
-        .retain(|entry| entry.checkout_id != checkout_id);
-    if state.entries.len() != before {
-        let _ = state.save_default();
-    }
 }
 
 fn wait_for_web_launch_target(app_id: &str, direct_target: &str) -> String {

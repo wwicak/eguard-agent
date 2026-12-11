@@ -31,6 +31,11 @@ enum TrayCommand {
     Disconnect {
         session_id: String,
     },
+    /// Per-app disconnect: closes the app's session and drops any pending
+    /// (not yet granted) target so it is not re-requested.
+    CloseApp {
+        app_id: String,
+    },
     DisconnectAll,
     DisableTransport,
     EnableTransport,
@@ -125,6 +130,10 @@ struct PamLaunchEntry {
     started_at_unix: i64,
     #[serde(default)]
     base_url: Option<String>,
+    /// Executable launched by the tray; kept so rewriting the state file does
+    /// not drop the tray's PID-reuse guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +179,8 @@ impl AgentRuntime {
             return Ok(());
         }
         self.reconcile_pam_runtime_state().await?;
+        self.reconcile_ztna_sessions_with_controller_if_due(now_unix)
+            .await;
         self.write_tray_bookmark_state().await?;
         self.write_tray_session_state(now_unix).await?;
         Ok(())
@@ -271,6 +282,20 @@ impl AgentRuntime {
                     .await
                 {
                     info!(requested_session_id = %session_id, "ignoring tray disconnect for inactive session");
+                }
+            }
+            TrayCommand::CloseApp { app_id } => {
+                let app_id = app_id.trim();
+                if !app_id.is_empty()
+                    && self
+                        .close_ztna_app(app_id, "disconnected from tray request")
+                        .await
+                        .is_none()
+                {
+                    info!(
+                        app_id,
+                        "tray close app: no active session (pending target cleared)"
+                    );
                 }
             }
             TrayCommand::DisconnectAll => {
@@ -506,6 +531,44 @@ impl AgentRuntime {
         Some(active)
     }
 
+    /// After a controller restart local grants can outlive the controller's
+    /// session table. Every ~30 s drop local sessions the controller no longer
+    /// reports as active and requeue them so the app reconnects.
+    async fn reconcile_ztna_sessions_with_controller_if_due(&mut self, now_unix: i64) {
+        if self.ztna_sessions.is_empty() {
+            return;
+        }
+        if self.ztna_controller_reconcile_at.is_some_and(|last| {
+            now_unix.saturating_sub(last) < ZTNA_CONTROLLER_RECONCILE_INTERVAL_SECS
+        }) {
+            return;
+        }
+        self.ztna_controller_reconcile_at = Some(now_unix);
+        // Network errors yield None: never tear sessions down on a failed fetch.
+        let Some(remote) = self.active_ztna_sessions_from_controller(now_unix).await else {
+            return;
+        };
+        let remote_ids: Vec<String> = remote.into_iter().map(|s| s.session_id).collect();
+        self.close_sessions_missing_on_controller(&remote_ids, now_unix)
+            .await;
+    }
+
+    async fn close_sessions_missing_on_controller(&mut self, remote_ids: &[String], now_unix: i64) {
+        let local: Vec<(String, String, i64)> = self
+            .ztna_sessions
+            .sessions()
+            .map(|(app, s)| (app.clone(), s.session_id.clone(), s.granted_at))
+            .collect();
+        for app in stale_local_ztna_apps(&local, remote_ids, now_unix) {
+            if let Some(target) = self
+                .close_ztna_app(&app, "session no longer active on controller")
+                .await
+            {
+                self.ztna_sessions.requeue(&app, target, now_unix);
+            }
+        }
+    }
+
     pub(super) fn queue_all_pam_launch_cleanup(&self) -> Result<()> {
         self.cleanup_all_pam_launches_now(Some("agent_shutdown_cleanup"))
     }
@@ -536,6 +599,27 @@ impl AgentRuntime {
         }
         write_json(&path, &PamLaunchState::default())
     }
+}
+
+const ZTNA_CONTROLLER_RECONCILE_INTERVAL_SECS: i64 = 30;
+/// Grace period: a fresh grant may not be listed by the controller yet.
+const ZTNA_CONTROLLER_RECONCILE_MIN_AGE_SECS: i64 = 20;
+
+/// Apps whose local session (`(app_id, session_id, granted_at)`) is older than
+/// the grace period and absent from the controller's active session ids.
+fn stale_local_ztna_apps(
+    local: &[(String, String, i64)],
+    remote_active_ids: &[String],
+    now_unix: i64,
+) -> Vec<String> {
+    local
+        .iter()
+        .filter(|(_, session_id, granted_at)| {
+            now_unix.saturating_sub(*granted_at) > ZTNA_CONTROLLER_RECONCILE_MIN_AGE_SECS
+                && !remote_active_ids.iter().any(|id| id == session_id)
+        })
+        .map(|(app, _, _)| app.clone())
+        .collect()
 }
 
 fn parse_unix_timestamp(raw: &str) -> Option<i64> {
@@ -865,6 +949,149 @@ mod tests {
             .await
             .expect("disconnect unknown");
         assert_eq!(runtime.ztna_sessions.sessions().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn close_app_closes_only_that_app() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-close-app");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        install_test_session(&mut runtime, "rdp-prod", "s-rdp", "10.1.0.1", true).await;
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", true).await;
+
+        runtime
+            .apply_tray_command(&TrayCommand::CloseApp {
+                app_id: "rdp-prod".into(),
+            })
+            .await
+            .expect("close app");
+        assert!(runtime.ztna_sessions.session("rdp-prod").is_none());
+        assert!(runtime.ztna_sessions.target("rdp-prod").is_none());
+        assert_eq!(
+            runtime
+                .ztna_sessions
+                .session("ssh-prod")
+                .unwrap()
+                .session_id,
+            "s-ssh"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_app_clears_pending_only_target() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let mut runtime = AgentRuntime::new(AgentConfig::default()).expect("runtime");
+        runtime
+            .apply_tray_command(&TrayCommand::OpenApp {
+                app_id: "rdp-prod".into(),
+                forward_host: None,
+                forward_port: None,
+            })
+            .await
+            .expect("open app");
+        assert!(runtime.ztna_sessions.target("rdp-prod").is_some());
+
+        runtime
+            .apply_tray_command(&TrayCommand::CloseApp {
+                app_id: "rdp-prod".into(),
+            })
+            .await
+            .expect("close app");
+        assert!(runtime.ztna_sessions.target("rdp-prod").is_none());
+    }
+
+    #[tokio::test]
+    async fn close_app_unknown_app_is_noop() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-close-unknown");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut runtime = AgentRuntime::new(AgentConfig::default()).expect("runtime");
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", true).await;
+        runtime
+            .apply_tray_command(&TrayCommand::CloseApp {
+                app_id: "nope".into(),
+            })
+            .await
+            .expect("close unknown");
+        assert_eq!(runtime.ztna_sessions.sessions().count(), 1);
+    }
+
+    #[test]
+    fn close_app_command_round_trips_as_snake_case() {
+        let json = serde_json::to_value(TrayCommand::CloseApp {
+            app_id: "a1".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "close_app", "app_id": "a1"})
+        );
+    }
+
+    #[test]
+    fn stale_local_ztna_apps_respects_grace_period_and_remote_list() {
+        let local = vec![
+            ("old-missing".to_string(), "s1".to_string(), 1_000),
+            ("old-present".to_string(), "s2".to_string(), 1_000),
+            ("fresh-missing".to_string(), "s3".to_string(), 1_090),
+        ];
+        let remote = vec!["s2".to_string()];
+        assert_eq!(
+            super::stale_local_ztna_apps(&local, &remote, 1_100),
+            vec!["old-missing".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_missing_on_controller_are_closed_and_requeued() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-controller-reconcile");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut runtime = AgentRuntime::new(AgentConfig::default()).expect("runtime");
+        install_test_session(&mut runtime, "rdp-prod", "s-rdp", "10.1.0.1", true).await;
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", true).await;
+
+        // Fake controller list: only the SSH session survived the restart.
+        let now = 1_700_000_100;
+        runtime
+            .close_sessions_missing_on_controller(&["s-ssh".to_string()], now)
+            .await;
+        assert!(runtime.ztna_sessions.session("rdp-prod").is_none());
+        let pending = runtime
+            .ztna_sessions
+            .target("rdp-prod")
+            .expect("requeued target");
+        assert_eq!(pending.target.port, Some(22));
+        assert!(runtime.ztna_sessions.session("ssh-prod").is_some());
+    }
+
+    #[tokio::test]
+    async fn controller_reconcile_skips_on_network_error() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-controller-offline");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        cfg.ztna_controller_base_url = "http://127.0.0.1:9".to_string();
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        install_test_session(&mut runtime, "rdp-prod", "s-rdp", "10.1.0.1", true).await;
+
+        runtime
+            .reconcile_ztna_sessions_with_controller_if_due(1_700_000_100)
+            .await;
+        assert!(runtime.ztna_sessions.session("rdp-prod").is_some());
+        assert_eq!(runtime.ztna_controller_reconcile_at, Some(1_700_000_100));
     }
 
     #[tokio::test]

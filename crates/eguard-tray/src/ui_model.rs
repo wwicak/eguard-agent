@@ -82,12 +82,7 @@ pub fn normalize_proto(app_type: &str) -> &'static str {
 
 /// Built-in launcher ids per protocol (mirrors `prefs::resolve_launcher`).
 pub fn builtin_launchers(proto: &str) -> &'static [&'static str] {
-    match proto {
-        "ssh" => &["putty", "openssh", "html5"],
-        "rdp" => &["mstsc"],
-        "web" => &["system"],
-        _ => &[],
-    }
+    crate::prefs::builtin_launcher_ids(proto)
 }
 
 pub fn launcher_value(choice: &LauncherChoice) -> String {
@@ -287,6 +282,14 @@ pub fn validate_preferences(prefs: &TrayPreferences) -> Result<()> {
             }
             if let Err(err) = render_args(&client.args, &probe) {
                 bail!("{proto}: arguments of `{}` are invalid: {err}", client.name);
+            }
+        }
+        for (id, path) in &clients.paths {
+            if !builtin_launchers(proto).contains(&id.as_str()) {
+                bail!("{proto}: `{id}` is not a built-in client, so it cannot have a path");
+            }
+            if path.trim().trim_matches('"').trim().is_empty() {
+                bail!("{proto}: path for `{id}` is empty");
             }
         }
         if !is_valid_choice(proto, clients, &clients.default) {

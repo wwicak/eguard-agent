@@ -167,12 +167,13 @@ const retryUntil = new Map();
 const disconnecting = new Map();
 const PROTOS = ['ssh','rdp','vnc','web'];
 const PROTO_LABELS = {ssh:'SSH', rdp:'RDP', vnc:'VNC', web:'Web'};
-const BUILTINS = {ssh:['putty','openssh','html5'], rdp:['mstsc'], vnc:[], web:['system']};
-const LAUNCHER_LABELS = {auto:'Auto (recommended)', putty:'PuTTY', openssh:'OpenSSH (Windows)', html5:'Browser terminal (HTML5)', mstsc:'Remote Desktop (mstsc)', system:'System default browser'};
+const BUILTINS = {ssh:['putty','openssh','html5'], rdp:['mstsc'], vnc:['vncviewer'], web:['system']};
+const PATH_BUILTINS = {ssh:['putty','openssh'], rdp:['mstsc'], vnc:['vncviewer'], web:[]};
+const LAUNCHER_LABELS = {auto:'Auto (recommended)', putty:'PuTTY', openssh:'OpenSSH (Windows)', html5:'Browser terminal (HTML5)', mstsc:'Remote Desktop (mstsc)', vncviewer:'VNC Viewer', system:'System default browser'};
 const DEFAULT_ARGS = {ssh:'-ssh {user}@{host} -P {port}', rdp:'/v:{host}:{port}', vnc:'{host}::{port}', web:'{url}'};
 const LOG_LEVELS = ['error','warn','info','debug','trace'];
 let S = null;
-const ui = { search:'', chip:'all', cwOpen:null, cw:{launcher:'default', credential:'', remember:false}, draft:null, baseline:'', editing:null, saving:false, dismissed:'', settingsRendered:'' };
+const ui = { browseAt:Math.floor(Date.now()/1000)-1, search:'', chip:'all', cwOpen:null, cw:{launcher:'default', credential:'', remember:false}, draft:null, baseline:'', editing:null, saving:false, dismissed:'', settingsRendered:'' };
 function $(id){ return document.getElementById(id); }
 function esc(v){ return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function clone(v){ return JSON.parse(JSON.stringify(v)); }
@@ -326,7 +327,26 @@ function syncDraft(){
   if(settingsKey(ui.draft)===key) ui.baseline=key;
   return false;
 }
-function protoClients(proto){ const c=ui.draft.clients=ui.draft.clients||{}; c[proto]=c[proto]||{default:'auto', custom:[]}; c[proto].custom=c[proto].custom||[]; return c[proto]; }
+function protoClients(proto){ const c=ui.draft.clients=ui.draft.clients||{}; c[proto]=c[proto]||{default:'auto', custom:[]}; c[proto].custom=c[proto].custom||[]; c[proto].paths=c[proto].paths||{}; return c[proto]; }
+function detectedBuiltin(proto, id){ const d=(S.detected_clients||[]).filter(x=>x.proto===proto); return d.find(x=>x.id===id) || (proto==='vnc' ? d[0] : null); }
+function setBuiltinPath(proto, id, value, rerender){ const p=protoClients(proto).paths; if(String(value||'').trim()) p[id]=value; else delete p[id]; if(rerender) renderSettings(true); else updateDirty(); }
+function useDetectedPath(proto, id){ const d=detectedBuiltin(proto, id); if(d) setBuiltinPath(proto, id, d.path, true); }
+function browseExecutable(proto, id){ send({type:'browse_executable', proto, client:id}); }
+function applyBrowseResult(){
+  const r=S && S.browse_result; if(!r || !ui.draft || r.at_unix<=ui.browseAt) return false;
+  ui.browseAt=r.at_unix;
+  if(!r.path) return false;
+  if(r.client.startsWith('custom-edit')){ if(ui.editing && ui.editing.proto===r.proto){ ui.editing.path=r.path; return true; } return false; }
+  setBuiltinPath(r.proto, r.client, r.path, false); return true;
+}
+function builtinPathRows(proto){
+  const c=protoClients(proto);
+  return PATH_BUILTINS[proto].map(id=>{ const d=detectedBuiltin(proto, id);
+    return '<div class="client-path" style="display:flex;gap:6px;align-items:center;margin-top:6px"><span style="min-width:150px">'+esc(LAUNCHER_LABELS[id]||id)+' path</span>'+
+      '<input type="text" style="flex:1" value="'+esc(c.paths[id]||'')+'" placeholder="'+esc(d ? d.path : 'Auto-detect')+'" oninput="setBuiltinPath(\''+proto+'\', \''+id+'\', this.value, false)">'+
+      '<button onclick="browseExecutable(\''+proto+'\', \''+id+'\')">Browse…</button>'+
+      '<button '+(d?'':'disabled ')+'title="'+esc(d ? d.path : 'Not detected; run Detect installed clients')+'" onclick="useDetectedPath(\''+proto+'\', \''+id+'\')">Use detected</button></div>'; }).join('');
+}
 function savedCustom(proto, id){ return ((((S.preferences||{}).clients||{})[proto]||{}).custom||[]).some(x=>x.id===id); }
 function setDefaultClient(proto, value){ protoClients(proto).default=value; renderSettings(true); }
 function setGeneral(key, value){ ui.draft.general=ui.draft.general||{}; ui.draft.general[key]=value; renderSettings(true); }
@@ -361,7 +381,7 @@ function editForm(proto){
   const e=ui.editing; const detected=(S.detected_clients||[]).map((d,i)=>[i,d]).filter(x=>x[1].proto===proto);
   return '<div class="client-form">'+
     '<label>Name</label><input type="text" value="'+esc(e.name)+'" oninput="ui.editing.name=this.value" placeholder="e.g. MobaXterm">'+
-    '<label>Executable</label><div style="display:flex;gap:6px"><input type="text" style="flex:1" value="'+esc(e.path)+'" oninput="ui.editing.path=this.value" placeholder="C:\\Program Files\\...\\client.exe"><button onclick="detectClients()">Detect installed clients</button></div>'+
+    '<label>Executable</label><div style="display:flex;gap:6px"><input type="text" style="flex:1" value="'+esc(e.path)+'" oninput="ui.editing.path=this.value" placeholder="C:\\Program Files\\...\\client.exe"><button onclick="browseExecutable(\''+e.proto+'\', \'custom-edit\')">Browse…</button><button onclick="detectClients()">Detect installed clients</button></div>'+
     (detected.length?'<label>Detected</label><select onchange="pickDetected(this.value)"><option value="">Choose a detected client…</option>'+detected.map(x=>'<option value="'+x[0]+'">'+esc(x[1].name)+' — '+esc(x[1].path)+'</option>').join('')+'</select>':'')+
     '<label>Arguments</label><input type="text" value="'+esc(e.args)+'" oninput="ui.editing.args=this.value">'+
     '<span></span><span class="hint">Placeholders: {host} {port} {user} {url} {app_id} {session_id} {password_file}. Each space-separated token is one argument; never put passwords here.</span>'+
@@ -374,7 +394,7 @@ function protoBlock(proto){
   const radios=choices.map(o=>'<label><input type="radio" name="def-'+proto+'" value="'+esc(o[0])+'" '+(c.default===o[0]?'checked ':'')+'onchange="setDefaultClient(\''+proto+'\', this.value)"> '+esc(o[1])+(o[2]?' <span class="hint">(detected)</span>':'')+'</label>').join('');
   const testTitle = dirty ? 'Save changes before testing' : 'Start the selected client';
   const rows=c.custom.map((x,i)=>'<tr><td><b>'+esc(x.name)+'</b></td><td>'+esc(x.path)+'</td><td><code>'+esc(x.args)+'</code></td><td style="white-space:nowrap"><button onclick="editClient(\''+proto+'\','+i+')">Edit</button> <button class="danger" onclick="removeClient(\''+proto+'\','+i+')">Remove</button> <button '+(dirty||!savedCustom(proto,x.id)?'disabled ':'')+'title="'+testTitle+'" data-launcher="custom:'+esc(x.id)+'" onclick="testClient(\''+proto+'\', this.dataset.launcher)">Test launch</button></td></tr>');
-  return '<div class="proto-block"><h3>'+PROTO_LABELS[proto]+'</h3><div class="radio-row">'+radios+'</div>'+
+  return '<div class="proto-block"><h3>'+PROTO_LABELS[proto]+'</h3><div class="radio-row">'+radios+'</div>'+builtinPathRows(proto)+
     (rows.length?'<table><tr><th>Name</th><th>Executable</th><th>Arguments</th><th></th></tr>'+rows.join('')+'</table>':'<div class="hint">No custom clients.</div>')+
     '<div style="display:flex;gap:8px;margin-top:6px"><button onclick="editClient(\''+proto+'\',-1)">Add custom client</button><button '+(dirty?'disabled ':'')+'title="'+testTitle+'" onclick="testClient(\''+proto+'\', protoClients(\''+proto+'\').default)">Test launch</button></div>'+
     (ui.editing && ui.editing.proto===proto ? editForm(proto) : '')+'</div>';
@@ -428,7 +448,7 @@ window.__EGUARD_SET_STATE = function(s){
   S = s; window.__lastState = s; ui.saving = false;
   const live = new Set((s.sessions||[]).map(x=>x.session_id));
   disconnecting.forEach((at,id) => { if(!live.has(id) || Date.now()-at > 10000) disconnecting.delete(id); });
-  const changed = syncDraft();
+  const changed = syncDraft() | applyBrowseResult();
   render(); renderDiagAndLogs(); renderSettings(changed);
 };
 renderChips();
