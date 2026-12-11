@@ -209,6 +209,10 @@ pub struct PamLaunchEntry {
     pub started_at_unix: i64,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Executable actually launched, when it is not a well-known client
+    /// (custom client or configured path). Used to verify the PID before kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_exe: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +275,10 @@ pub enum TrayCommand {
         checkout_id: i64,
     },
     CleanupAllPamLaunches,
+    /// Tear down every agent session/tunnel of one application.
+    CloseApp {
+        app_id: String,
+    },
 }
 
 impl BookmarkState {
@@ -508,6 +516,13 @@ impl TrayCommandQueue {
             command,
         });
     }
+}
+
+/// Append one command to the agent's tray command queue.
+pub fn queue_tray_command(command: TrayCommand) -> Result<()> {
+    let mut queue = TrayCommandQueue::load_default()?;
+    queue.push(command);
+    queue.save_default()
 }
 
 pub fn upsert_launch_request_entry(entry: LaunchRequestEntry) -> Result<()> {

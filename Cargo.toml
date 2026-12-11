@@ -82,6 +82,8 @@ features = [
   "Win32_System_Time",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_System_Console",
   "Wdk_System_Threading",
 ]
 

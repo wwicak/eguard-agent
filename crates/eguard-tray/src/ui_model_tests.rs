@@ -201,7 +201,11 @@ fn validate_preferences_checks_builtin_client_paths() {
         .paths
         .insert("vncviewer".into(), r"C:\VNC\vncviewer.exe".into());
     assert!(validate_preferences(&prefs).is_ok());
-    prefs.clients.ssh.paths.insert("putty".into(), "  \"\" ".into());
+    prefs
+        .clients
+        .ssh
+        .paths
+        .insert("putty".into(), "  \"\" ".into());
     assert!(validate_preferences(&prefs)
         .unwrap_err()
         .to_string()

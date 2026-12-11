@@ -22,8 +22,10 @@ use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
 use crate::app::open_local_path;
 use crate::launcher::{
-    launch_bookmark, launch_launch_request_with_session_fallback, reconcile_pending_launch_requests,
+    disconnect_session, launch_bookmark, launch_launch_request_with_session_fallback,
+    prune_exited_pam_launches, reconcile_pending_launch_requests, record_launch_failure,
 };
+use crate::session_lifecycle::{is_pending_approval_error, pam_session_id};
 use crate::state::{
     bookmark_cache_path, clear_launch_request_entry, dlp_state_path, launch_request_state_path,
     pam_launch_state_path, session_state_path, snapshot_session_cache, tray_heartbeat_path,
@@ -71,6 +73,9 @@ pub fn run_windows_tray() -> Result<()> {
                 if let Err(err) = reconcile_pending_launch_requests() {
                     error!(error = %err, "pending launch reconciliation failed");
                 }
+                // Watcher threads die with the tray process that spawned them;
+                // reap launches whose client exited without one.
+                prune_exited_pam_launches();
                 if tray_icon.is_none() {
                     match initialize_tray_icon(&mut state) {
                         Ok(icon) => {
@@ -758,9 +763,17 @@ fn handle_menu_event(state: &mut TrayUiState, menu_id: &MenuId) -> Result<()> {
             preferences.save_default()?;
         }
         MenuAction::DisconnectSession(session_id) => {
-            // Do not block the UI thread waiting for the agent; the menu refreshes
-            // on the next tick once the session cache changes.
-            queue_command(TrayCommand::Disconnect { session_id })?;
+            // PAM cleanup kills the client and checks the credential in over
+            // the network; keep that off the event-loop thread. The menu
+            // refreshes on the next tick once the session cache changes.
+            let spawned = std::thread::Builder::new()
+                .name("ztna-disconnect".into())
+                .spawn(move || {
+                    if let Err(err) = disconnect_session(&session_id) {
+                        error!(session_id, error = %err, "tray disconnect failed");
+                    }
+                });
+            spawned.context("spawn disconnect thread")?;
         }
         MenuAction::CleanupPamLaunch(checkout_id) => {
             queue_command(TrayCommand::CleanupPamLaunch { checkout_id })?;
@@ -860,19 +873,15 @@ fn launch_bookmark_from_menu(
             outcome_message.as_deref().map_or(Ok(()), Err),
         ));
         if let Err(err) = &launch_result {
-            if err
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("pending approval")
-            {
-                return Ok(());
-            }
-            let _ = upsert_launch_request_entry(LaunchRequestEntry::failed(
+            record_launch_failure(
                 app_id,
                 &effective_request.target,
                 effective_request.launcher.as_deref(),
-                err.to_string(),
-            ));
+                err,
+            );
+            if is_pending_approval_error(&err.to_string()) {
+                return Ok(());
+            }
         }
         if launch_result.is_ok() {
             let _ = clear_launch_request_entry(app_id);
@@ -956,12 +965,12 @@ fn open_manager_window(tab: Option<&str>) -> Result<()> {
         if let Some(tab) = tab {
             command.env(crate::ui::MANAGER_TAB_ENV, tab);
         }
+        // No std handle redirection here: the manager clears its own handles
+        // at startup, and forcing NUL handles was inherited by every client it
+        // launched (OpenSSH then rendered a blank, hung console).
         command
             .arg("manage")
             .creation_flags(CREATE_NO_WINDOW | 0x0000_0008)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
             .context("open ZTNA manager window")?;
     }
@@ -1259,7 +1268,9 @@ fn effective_sessions(bookmarks: &BookmarkState) -> Result<Vec<crate::state::Ses
     let pam_sessions = sessions_from_pam_launches(bookmarks).unwrap_or_default();
 
     #[cfg(target_os = "windows")]
-    if sessions.is_empty() {
+    if sessions.is_empty()
+        && crate::session_lifecycle::wireguard_fallback_allowed(session_cache_age())
+    {
         if let Some(session) = session_from_wireguard(bookmarks)? {
             sessions.push(session);
         }
@@ -1294,7 +1305,7 @@ fn sessions_from_pam_launches(
                 .iter()
                 .find(|bookmark| bookmark.app_id == entry.app_id);
             crate::state::SessionEntry {
-                session_id: String::new(),
+                session_id: pam_session_id(entry.checkout_id),
                 app_id: entry.app_id.clone(),
                 app_name: bookmark
                     .map(|bookmark| bookmark.name.clone())
@@ -1319,21 +1330,64 @@ fn sessions_from_pam_launches(
     Ok(sessions)
 }
 
+/// Age of the agent's session cache, `None` when it is missing.
+#[cfg(target_os = "windows")]
+fn session_cache_age() -> Option<Duration> {
+    let modified = fs::metadata(session_state_path().ok()?)
+        .ok()?
+        .modified()
+        .ok()?;
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default(),
+    )
+}
+
+/// `wg.exe show` output, or `None` if it is missing, fails or hangs. The menu
+/// is rebuilt on the tray event loop, so the probe is bounded.
+#[cfg(target_os = "windows")]
+fn run_wg_show() -> Option<String> {
+    use std::io::Read;
+    const WG_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut cmd = Command::new(r"C:\Program Files\WireGuard\wg.exe");
+    cmd.arg("show").stdout(Stdio::piped());
+    configure_hidden_console_command(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    // Drain stdout on a helper thread so a full pipe cannot stall wg.exe.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let deadline = Instant::now() + WG_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!("wg.exe show timed out; skipping WireGuard session probe");
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    status
+        .success()
+        .then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
 #[cfg(target_os = "windows")]
 fn session_from_wireguard(bookmarks: &BookmarkState) -> Result<Option<crate::state::SessionEntry>> {
-    let mut cmd = Command::new(r"C:\Program Files\WireGuard\wg.exe");
-    cmd.arg("show");
-    configure_hidden_console_command(&mut cmd);
     // WireGuard for Windows may not be installed (yet); that must not prevent
     // the tray menu from building. Treat a missing/failing wg.exe as "no session".
-    let output = match cmd.output() {
-        Ok(output) => output,
-        Err(_) => return Ok(None),
-    };
-    if !output.status.success() {
+    let Some(raw) = run_wg_show() else {
         return Ok(None);
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
+    };
     let Some(interface_name) = raw
         .lines()
         .find_map(|line| line.trim().strip_prefix("interface: ").map(str::trim))

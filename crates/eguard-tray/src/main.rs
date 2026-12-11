@@ -7,6 +7,8 @@ mod manager_html;
 mod protocol;
 mod state;
 mod prefs;
+mod process;
+mod session_lifecycle;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod toast;
 mod tray;
@@ -32,8 +34,9 @@ use std::os::windows::process::CommandExt;
 
 use app::open_admin_ui;
 use launcher::{
-    cleanup_all_pam_launches, cleanup_pam_launch, launch_bookmark,
+    cleanup_all_pam_launches, cleanup_pam_launch, disconnect_session, launch_bookmark,
     launch_launch_request_with_session_fallback, reconcile_pam_launches_on_startup,
+    record_launch_failure,
 };
 use protocol::LaunchRequest;
 use state::{
@@ -75,6 +78,39 @@ enum Command {
     Askpass,
 }
 
+impl Command {
+    /// Modes that run a window or tray rather than print to a console.
+    fn is_gui(&self) -> bool {
+        matches!(
+            self,
+            Command::Tray | Command::Manage | Command::HandleUrl { .. } | Command::Open { .. }
+        )
+    }
+}
+
+/// A `windows_subsystem = "windows"` process started without a console can
+/// still inherit invalid or redirected std handles. Children launched from it
+/// (OpenSSH in its own console) then inherit those instead of their new
+/// console, leaving the terminal blank or hung. Clear them so children bind to
+/// their own console. A real console (CLI use) is left untouched.
+#[cfg(target_os = "windows")]
+fn detach_std_handles_for_gui() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        GetConsoleWindow, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    if !unsafe { GetConsoleWindow() }.is_invalid() {
+        return;
+    }
+    for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let _ = unsafe { SetStdHandle(std_handle, HANDLE(std::ptr::null_mut())) };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detach_std_handles_for_gui() {}
+
 #[tokio::main]
 async fn main() {
     if let Err(err) = real_main().await {
@@ -97,8 +133,12 @@ async fn real_main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let _ = ensure_start_menu_shortcut();
     let cli = Cli::parse();
+    let command = cli.command.unwrap_or(Command::Tray);
+    if command.is_gui() {
+        detach_std_handles_for_gui();
+    }
 
-    match cli.command.unwrap_or(Command::Tray) {
+    match command {
         Command::RegisterProtocol => protocol::register_protocol_handler(current_exe_string()?),
         Command::HandleUrl { url } => {
             ensure_background_tray()?;
@@ -108,14 +148,21 @@ async fn real_main() -> Result<()> {
                 forward_host: Some(request.forward_host()),
                 forward_port: request.forward_port(),
             })?;
-            launch_launch_request_with_session_fallback(&request)
+            let result = launch_launch_request_with_session_fallback(&request);
+            if let Err(err) = &result {
+                record_launch_failure(
+                    &request.app_id,
+                    &request.target,
+                    request.launcher.as_deref(),
+                    err,
+                );
+            }
+            result
         }
         Command::List => list_bookmarks(),
         Command::Open { app_id } => open_bookmark(&app_id),
         Command::ListSessions => list_sessions(),
-        Command::Disconnect { session_id } => {
-            enqueue_command(state::TrayCommand::Disconnect { session_id })
-        }
+        Command::Disconnect { session_id } => disconnect_session(&session_id),
         Command::DisconnectAll => enqueue_command(state::TrayCommand::DisconnectAll),
         Command::DisableTransport => enqueue_command(state::TrayCommand::DisableTransport),
         Command::EnableTransport => enqueue_command(state::TrayCommand::EnableTransport),
@@ -300,11 +347,8 @@ fn open_bookmark(app_id: &str) -> Result<()> {
     let _ = wait_for_session_cache_update(&session_snapshot, Duration::from_secs(8));
     let result = launch_bookmark(&bookmark);
     if let Err(err) = &result {
-        if err
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("pending approval")
-        {
+        record_launch_failure(app_id, &parsed.target, parsed.launcher.as_deref(), err);
+        if session_lifecycle::is_pending_approval_error(&err.to_string()) {
             return Ok(());
         }
     }
@@ -429,7 +473,7 @@ fn run_tray_watchdog(parent_pid: u32) -> Result<()> {
             return Ok(());
         }
 
-        let parent_alive = windows_process_alive(parent_pid);
+        let parent_alive = process::process_alive(parent_pid);
         let heartbeat_matches_parent = std::fs::read_to_string(&heartbeat_path)
             .ok()
             .map(|value| value.trim() == parent_pid.to_string())
@@ -472,23 +516,6 @@ fn run_tray_watchdog(parent_pid: u32) -> Result<()> {
 #[cfg(not(target_os = "windows"))]
 fn run_tray_watchdog(_parent_pid: u32) -> Result<()> {
     Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn windows_process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
-    };
-    let mut exit_code = 0u32;
-    let alive = unsafe { GetExitCodeProcess(handle, &mut exit_code).is_ok() }
-        && exit_code == STILL_ACTIVE.0 as u32;
-    let _ = unsafe { CloseHandle(handle) };
-    alive
 }
 
 #[cfg(target_os = "windows")]
