@@ -16,8 +16,8 @@ use wry::{WebView, WebViewBuilder};
 
 use crate::app::{set_tray_autostart, uninstall_agent_with_token};
 use crate::launcher::{
-    cleanup_pam_launch, disconnect_session, launch_bookmark,
-    launch_launch_request_with_session_fallback, record_launch_failure,
+    bookmark_uses_bastion, cleanup_pam_launch, disconnect_session, launch_bookmark,
+    launch_launch_request_with_session_fallback, prefers_bastion_launcher, record_launch_failure,
 };
 use crate::protocol::LaunchRequest;
 use crate::session_lifecycle::{is_pending_approval_error, pam_session_id};
@@ -337,11 +337,13 @@ fn connect_with(
         &target,
         request.launcher.as_deref(),
     ));
-    queue_command(TrayCommand::OpenApp {
-        app_id: app_id.to_string(),
-        forward_host: bookmark.target_host.clone(),
-        forward_port: bookmark.target_port.map(|port| port as u16),
-    })?;
+    if !prefers_bastion_launcher(&request) {
+        queue_command(TrayCommand::OpenApp {
+            app_id: app_id.to_string(),
+            forward_host: bookmark.target_host.clone(),
+            forward_port: bookmark.target_port.map(|port| port as u16),
+        })?;
+    }
     let app_name = bookmark.name.clone();
     let app_id_owned = app_id.to_string();
     // Launch waits on tunnel grant / PAM checkout; keep the window responsive.
@@ -726,11 +728,13 @@ fn queue_open_app(app_id: &str) -> Result<()> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(app_id);
     let _ = upsert_launch_request_entry(LaunchRequestEntry::connecting(app_id, target, None));
-    queue_command(TrayCommand::OpenApp {
-        app_id: app_id.to_string(),
-        forward_host: bookmark.target_host.clone(),
-        forward_port: bookmark.target_port.map(|port| port as u16),
-    })?;
+    if !bookmark_uses_bastion(bookmark) {
+        queue_command(TrayCommand::OpenApp {
+            app_id: app_id.to_string(),
+            forward_host: bookmark.target_host.clone(),
+            forward_port: bookmark.target_port.map(|port| port as u16),
+        })?;
+    }
     match launch_bookmark(bookmark) {
         Ok(()) => Ok(()),
         Err(err) => {

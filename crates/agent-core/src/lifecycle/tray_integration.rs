@@ -281,7 +281,12 @@ impl AgentRuntime {
                     .close_ztna_session_id(session_id, "disconnected from tray request")
                     .await
                 {
-                    info!(requested_session_id = %session_id, "ignoring tray disconnect for inactive session");
+                    // Not tracked locally (bastion grant, agent restart, ...):
+                    // release it on the controller so the tray entry goes away.
+                    let released = self
+                        .release_controller_sessions(|s| s.session_id == *session_id)
+                        .await;
+                    info!(requested_session_id = %session_id, released, "tray disconnect for untracked session released on controller");
                 }
             }
             TrayCommand::CloseApp { app_id } => {
@@ -292,16 +297,21 @@ impl AgentRuntime {
                         .await
                         .is_none()
                 {
+                    let released = self
+                        .release_controller_sessions(|s| s.app_id == app_id)
+                        .await;
                     info!(
                         app_id,
-                        "tray close app: no active session (pending target cleared)"
+                        released,
+                        "tray close app: no local session; controller sessions released"
                     );
                 }
             }
             TrayCommand::DisconnectAll => {
                 self.stop_all_ztna_sessions("all sessions disconnected from tray request", false)
                     .await;
-                info!("cleared all ztna targets from disconnect all request");
+                let released = self.release_controller_sessions(|_| true).await;
+                info!(released, "cleared all ztna targets from disconnect all request");
             }
             TrayCommand::DisableTransport => {
                 self.config.transport_mode = "http".to_string();
@@ -481,6 +491,23 @@ impl AgentRuntime {
             }
         }
         sessions
+    }
+
+    /// Release controller-side active sessions of this agent matching `keep`.
+    /// Returns how many were released.
+    async fn release_controller_sessions<F>(&self, matches: F) -> usize
+    where
+        F: Fn(&SessionEntry) -> bool,
+    {
+        let Some(remote) = self.active_ztna_sessions_from_controller(super::timing::now_unix()).await else {
+            return 0;
+        };
+        let mut released = 0;
+        for session in remote.iter().filter(|s| matches(s)) {
+            self.release_ztna_grant(&session.session_id).await;
+            released += 1;
+        }
+        released
     }
 
     async fn active_ztna_sessions_from_controller(

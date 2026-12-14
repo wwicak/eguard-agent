@@ -190,6 +190,12 @@ impl ZtnaSessionTable {
         due
     }
 
+    /// Stop wanting `app_id` without touching an active session (bastion apps
+    /// are launched by the tray through the server broker, not the tunnel).
+    pub fn forget_target(&mut self, app_id: &str) {
+        self.targets.remove(app_id);
+    }
+
     /// Keep wanting `app_id` but wait one request interval before asking again
     /// (legacy single-session semantics after idle teardown / transport toggle).
     pub fn requeue(&mut self, app_id: &str, target: ForwardTarget, now: i64) {

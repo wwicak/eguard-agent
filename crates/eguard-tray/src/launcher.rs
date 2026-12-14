@@ -368,6 +368,10 @@ fn cleanup_all_pam_launches_with_reason(reason: Option<&str>) -> Result<()> {
 }
 
 fn launch_with_session_fallback(app_id: &str, request: &LaunchRequest) -> Result<()> {
+    // Bastion apps connect to the server broker; there is no local tunnel to wait for.
+    if prefers_bastion_launcher(request) {
+        return launch_launch_request(request);
+    }
     match normalized_app_type(&request.app_type).as_str() {
         "web" | "https" | "http" => {
             let mut resolved = request.clone();
@@ -691,6 +695,11 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
             return outcome;
         }
     }
+    if normalized_app_type(&request.app_type) == "rdp" {
+        return Err(anyhow!(
+            "RDP bastion broker is not available for this session (check that a PAM credential is linked to the application)"
+        ));
+    }
     let launch_url = resolve_bastion_browser_launch_url(request, &envelope)
         .ok_or_else(|| anyhow!("bastion session missing browser launch URL or proxy metadata"))?;
     let open_result = open_external_url(&launch_url);
@@ -746,7 +755,14 @@ fn is_external_browser_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
 }
 
-fn prefers_bastion_launcher(request: &LaunchRequest) -> bool {
+/// True when the bookmark launches through the server bastion (no local tunnel).
+pub fn bookmark_uses_bastion(bookmark: &BookmarkEntry) -> bool {
+    LaunchRequest::parse(&bookmark.launch_uri)
+        .map(|request| prefers_bastion_launcher(&request))
+        .unwrap_or(false)
+}
+
+pub fn prefers_bastion_launcher(request: &LaunchRequest) -> bool {
     matches!(
         request.launcher.as_deref().map(|value| value.trim().to_ascii_lowercase()),
         Some(value) if value == "bastion_web" || value == "bastion-browser" || value == "bastion" || value == "bastion_ssh" || value == "bastion_rdp"
@@ -976,11 +992,15 @@ fn read_agent_conf_string(key: &str) -> Option<String> {
     None
 }
 
+/// Terminating brokers (`rdp_terminating_broker`, `rdp_internal_terminating_broker`)
+/// authenticate the viewer with the per-session proxy credentials; the target
+/// credential stays on the server.
 fn bastion_proxy_session_uses_proxy_credentials(session: &BastionSessionRecord) -> bool {
     session
         .proxy_mode
         .trim()
-        .eq_ignore_ascii_case("rdp_terminating_broker")
+        .to_ascii_lowercase()
+        .ends_with("terminating_broker")
 }
 
 fn launch_rdp_proxy_session(request: &LaunchRequest, session: &BastionSessionRecord) -> Result<()> {
@@ -1863,6 +1883,16 @@ mod tests {
             expires_at: String::new(),
         };
         assert!(bastion_proxy_session_uses_proxy_credentials(&session));
+        let internal = BastionSessionRecord {
+            proxy_mode: "rdp_internal_terminating_broker".to_string(),
+            ..session.clone()
+        };
+        assert!(bastion_proxy_session_uses_proxy_credentials(&internal));
+        let direct = BastionSessionRecord {
+            proxy_mode: "rdp_proxy".to_string(),
+            ..session
+        };
+        assert!(!bastion_proxy_session_uses_proxy_credentials(&direct));
     }
 
     #[test]

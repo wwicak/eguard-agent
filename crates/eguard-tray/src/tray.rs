@@ -23,7 +23,7 @@ use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use crate::app::open_local_path;
 use crate::launcher::{
     disconnect_session, launch_bookmark, launch_launch_request_with_session_fallback,
-    prune_exited_pam_launches, reconcile_pending_launch_requests, record_launch_failure,
+    prefers_bastion_launcher, prune_exited_pam_launches, reconcile_pending_launch_requests, record_launch_failure,
 };
 use crate::session_lifecycle::{is_pending_approval_error, pam_session_id};
 use crate::state::{
@@ -853,12 +853,14 @@ fn launch_bookmark_from_menu(
             &effective_request.target,
             effective_request.launcher.as_deref(),
         ))?;
-        queue_command(TrayCommand::OpenApp {
-            app_id: app_id.to_string(),
-            forward_host: bookmark.target_host.clone(),
-            forward_port: bookmark.target_port.map(|port| port as u16),
-        })?;
-        let _ = wait_for_session_cache_update(&session_snapshot, Duration::from_secs(8));
+        if !prefers_bastion_launcher(&effective_request) {
+            queue_command(TrayCommand::OpenApp {
+                app_id: app_id.to_string(),
+                forward_host: bookmark.target_host.clone(),
+                forward_port: bookmark.target_port.map(|port| port as u16),
+            })?;
+            let _ = wait_for_session_cache_update(&session_snapshot, Duration::from_secs(8));
+        }
         record_recent_launch(&bookmark, &effective_request)?;
 
         let launch_result = if launcher_override.is_some() || effective_request.temp_token.is_some()

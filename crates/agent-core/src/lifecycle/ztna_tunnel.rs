@@ -179,6 +179,12 @@ impl AgentRuntime {
             let bastion_target = bastion_target(&grant);
             info!(app_id = app, session_id = %grant.session_id, bastion_target = %bastion_target, "ztna bastion-mode decision received");
             self.ztna_last_outcome = Some(format!("bastion mode signaled: {bastion_target}"));
+            // Bastion apps never get a local tunnel: the tray connects to the
+            // server broker itself. Drop the pending target so the request is
+            // not repeated every interval, and release the grant so the
+            // controller does not keep a phantom "active" session for the tray.
+            self.ztna_sessions.forget_target(app);
+            self.release_ztna_grant(&grant.session_id).await;
             return Ok(());
         }
 
@@ -331,7 +337,7 @@ impl AgentRuntime {
         self.ztna_last_outcome = Some(reason.to_string());
     }
 
-    async fn release_ztna_grant(&self, session_id: &str) {
+    pub(super) async fn release_ztna_grant(&self, session_id: &str) {
         if let Some(client) = self.ztna_client.as_ref() {
             if let Err(err) = client.release_tunnel(session_id).await {
                 warn!(session_id, error = %err, "failed to release ztna session");

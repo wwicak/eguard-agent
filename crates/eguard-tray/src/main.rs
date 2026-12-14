@@ -143,11 +143,14 @@ async fn real_main() -> Result<()> {
         Command::HandleUrl { url } => {
             ensure_background_tray()?;
             let request = LaunchRequest::parse(&url)?;
-            enqueue_command(state::TrayCommand::OpenApp {
-                app_id: request.app_id.clone(),
-                forward_host: Some(request.forward_host()),
-                forward_port: request.forward_port(),
-            })?;
+            // Bastion apps are reached through the server broker, not a local tunnel.
+            if !launcher::prefers_bastion_launcher(&request) {
+                enqueue_command(state::TrayCommand::OpenApp {
+                    app_id: request.app_id.clone(),
+                    forward_host: Some(request.forward_host()),
+                    forward_port: request.forward_port(),
+                })?;
+            }
             let result = launch_launch_request_with_session_fallback(&request);
             if let Err(err) = &result {
                 record_launch_failure(
