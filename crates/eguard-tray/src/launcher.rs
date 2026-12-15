@@ -1,4 +1,5 @@
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +15,9 @@ use pam::{
     launch_ssh_request, ApprovalStatusEnvelope, BastionSessionRecord, BastionSessionRequest,
     BrowserTerminalSessionRequest, CheckoutRequest, PamHttpClient, SecretString, SshLaunchRequest,
 };
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+use url::Url;
 
 use crate::app::open_external_url;
 use crate::prefs::{self, ArgContext, CustomClient, LauncherChoice};
@@ -26,10 +29,62 @@ use crate::session_lifecycle::{
 };
 use crate::state::TrayPreferences;
 use crate::state::{
-    clear_launch_request_entry, queue_tray_command, upsert_launch_request_entry, BookmarkEntry,
-    BookmarkState, LaunchRequestEntry, LaunchRequestState, PamLaunchEntry, PamLaunchState,
-    SessionState, TrayCommand,
+    clear_launch_request_entry, pam_launch_state_path, queue_tray_command,
+    upsert_launch_request_entry, BookmarkEntry, BookmarkState, LaunchRequestEntry,
+    LaunchRequestState, PamLaunchEntry, PamLaunchState, SessionState, TrayCommand,
 };
+
+/// Controller `proxy_mode` for a recorded RDP session rendered by Apache
+/// Guacamole in the user's browser (no local RDP client involved).
+pub const RDP_GUAC_BROWSER_MODE: &str = "rdp_guac_browser";
+
+/// One browser-rendered bastion session started by this tray. Shared with the
+/// agent service (`ztna-bastion-launches.json`), which ends the session on the
+/// controller when the user disconnects. Never stores the launch URL or token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BastionLaunchEntry {
+    pub session_id: String,
+    pub app_id: String,
+    pub mode: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub started_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BastionLaunchState {
+    #[serde(default)]
+    pub entries: Vec<BastionLaunchEntry>,
+}
+
+fn bastion_launch_state_path() -> Result<PathBuf> {
+    Ok(pam_launch_state_path()?.with_file_name("ztna-bastion-launches.json"))
+}
+
+impl BastionLaunchState {
+    pub fn load_default() -> Result<Self> {
+        let path = bastion_launch_state_path()?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
+    }
+
+    pub fn save_default(&self) -> Result<()> {
+        let path = bastion_launch_state_path()?;
+        let raw = serde_json::to_string_pretty(self)?;
+        std::fs::write(&path, raw).with_context(|| format!("write {}", path.display()))
+    }
+
+    fn record(&mut self, entry: BastionLaunchEntry) {
+        self.entries
+            .retain(|existing| existing.session_id != entry.session_id);
+        self.entries.push(entry);
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn configure_hidden_console_command(cmd: &mut Command) {
@@ -660,17 +715,22 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
         agent_id,
         app_id: request.app_id.clone(),
     }))?;
-    if let Some(session) = envelope.session.as_ref() {
-        let mode = session.proxy_mode.trim().to_ascii_lowercase();
-        let has_proxy_fields = bastion_session_has_proxy_fields(session);
-        let assisted_direct = should_launch_rdp_assisted_direct(request, session);
-        if mode == "rdp_assisted_direct" || has_proxy_fields || assisted_direct {
-            let outcome = if assisted_direct {
-                launch_rdp_assisted_direct_bastion(request, session)
-            } else if mode == "rdp_proxy" || normalized_app_type(&request.app_type) == "rdp" {
-                launch_rdp_proxy_session(request, session)
-            } else {
-                launch_ssh_request(&SshLaunchRequest {
+    let outcome = match classify_bastion_session(request, &envelope) {
+        BastionLaunchKind::GuacBrowser => {
+            let session = envelope.session.as_ref().expect("guac kind implies session");
+            launch_rdp_guac_browser(request, session, open_external_url)
+        }
+        BastionLaunchKind::RdpAssistedDirect => {
+            let session = envelope.session.as_ref().expect("kind implies session");
+            launch_rdp_assisted_direct_bastion(request, session)
+        }
+        BastionLaunchKind::RdpProxy => {
+            let session = envelope.session.as_ref().expect("kind implies session");
+            launch_rdp_proxy_session(request, session)
+        }
+        BastionLaunchKind::SshProxy => {
+            let session = envelope.session.as_ref().expect("kind implies session");
+            launch_ssh_request(&SshLaunchRequest {
                     target: session.proxy_host.trim().to_string(),
                     port: Some(session.proxy_port as u16),
                     user: Some(session.proxy_username.trim().to_string()),
@@ -686,27 +746,153 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
                         .unwrap_or_default()
                         .clients
                         .builtin_path("ssh", "putty"),
-                })
-                .map(|_| ())
-            };
-            if outcome.is_ok() {
-                let _ = clear_launch_request_entry(&request.app_id);
-            }
-            return outcome;
+            })
+            .map(|_| ())
         }
-    }
-    if normalized_app_type(&request.app_type) == "rdp" {
-        return Err(anyhow!(
+        BastionLaunchKind::RdpUnavailable => Err(anyhow!(
             "RDP bastion broker is not available for this session (check that a PAM credential is linked to the application)"
-        ));
-    }
-    let launch_url = resolve_bastion_browser_launch_url(request, &envelope)
-        .ok_or_else(|| anyhow!("bastion session missing browser launch URL or proxy metadata"))?;
-    let open_result = open_external_url(&launch_url);
-    if open_result.is_ok() {
+        )),
+        BastionLaunchKind::WebBrowser => {
+            let launch_url = resolve_bastion_browser_launch_url(request, &envelope).ok_or_else(
+                || anyhow!("bastion session missing browser launch URL or proxy metadata"),
+            )?;
+            open_external_url(&launch_url)
+        }
+    };
+    if outcome.is_ok() {
         let _ = clear_launch_request_entry(&request.app_id);
     }
-    open_result
+    outcome
+}
+
+/// How a bastion session response is launched locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BastionLaunchKind {
+    /// `rdp_guac_browser`: open the controller's https launch URL, nothing local.
+    GuacBrowser,
+    /// RDP straight to the target with checked-out credentials.
+    RdpAssistedDirect,
+    /// mstsc against the controller's RDP broker (`rdp_proxy`, `*_terminating_broker`).
+    RdpProxy,
+    /// PuTTY against the SSH bastion.
+    SshProxy,
+    /// RDP requested but the response carries neither broker nor browser launch.
+    RdpUnavailable,
+    /// Legacy web bastion: open the launch URL from session/profile/target.
+    WebBrowser,
+}
+
+fn classify_bastion_session(
+    request: &LaunchRequest,
+    envelope: &pam::BastionSessionEnvelope,
+) -> BastionLaunchKind {
+    let is_rdp = normalized_app_type(&request.app_type) == "rdp";
+    if let Some(session) = envelope.session.as_ref() {
+        let mode = session.proxy_mode.trim().to_ascii_lowercase();
+        // The mode decides before any proxy/URL heuristics so a Guacamole
+        // response can never degrade into mstsc or a generic browser launch.
+        if mode == RDP_GUAC_BROWSER_MODE {
+            return BastionLaunchKind::GuacBrowser;
+        }
+        let has_proxy_fields = bastion_session_has_proxy_fields(session);
+        if should_launch_rdp_assisted_direct(request, session) {
+            return BastionLaunchKind::RdpAssistedDirect;
+        }
+        if mode == "rdp_assisted_direct" || has_proxy_fields {
+            return if mode == "rdp_proxy" || is_rdp {
+                BastionLaunchKind::RdpProxy
+            } else {
+                BastionLaunchKind::SshProxy
+            };
+        }
+    }
+    if is_rdp {
+        BastionLaunchKind::RdpUnavailable
+    } else {
+        BastionLaunchKind::WebBrowser
+    }
+}
+
+/// Open a Guacamole-rendered RDP session in the default browser and remember
+/// it so Disconnect can end it on the controller. `open` is injected so the
+/// decision logic is testable without a desktop; production passes
+/// `open_external_url`.
+fn launch_rdp_guac_browser(
+    request: &LaunchRequest,
+    session: &BastionSessionRecord,
+    open: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let launch_url = rdp_guac_launch_url(session)?;
+    let redacted = redact_launch_url(&launch_url);
+    info!(
+        app_id = %request.app_id,
+        session_id = %session.session_id,
+        launch_url = %redacted,
+        "opening recorded RDP session in browser"
+    );
+    open(&launch_url).with_context(|| format!("open browser for {redacted}"))?;
+    let mut state = BastionLaunchState::load_default().unwrap_or_default();
+    state.record(BastionLaunchEntry {
+        session_id: session.session_id.trim().to_string(),
+        app_id: request.app_id.clone(),
+        mode: RDP_GUAC_BROWSER_MODE.to_string(),
+        target: request.target.trim().to_string(),
+        started_at_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64,
+    });
+    if let Err(err) = state.save_default() {
+        warn!(
+            session_id = %session.session_id,
+            error = %err,
+            "browser session opened but could not be recorded; Disconnect will not end it"
+        );
+    }
+    Ok(())
+}
+
+/// The Guacamole launch URL must be https with a host; there is no fallback.
+/// Errors never echo the URL (it carries the one-time session token).
+fn rdp_guac_launch_url(session: &BastionSessionRecord) -> Result<String> {
+    let raw = session.launch_url.trim();
+    if raw.is_empty() {
+        return Err(anyhow!(
+            "recorded RDP session is missing its browser launch URL"
+        ));
+    }
+    let parsed = Url::parse(raw)
+        .map_err(|_| anyhow!("recorded RDP session launch URL is not a valid https URL"))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("recorded RDP session launch URL must use https"));
+    }
+    if parsed.host_str().map_or(true, str::is_empty) {
+        return Err(anyhow!("recorded RDP session launch URL has no host"));
+    }
+    Ok(raw.to_string())
+}
+
+/// Log-safe form of a bastion launch URL: scheme + host[:port], the `/rdp/`
+/// prefix when present, and the token segment replaced by `<redacted>`.
+/// Query strings are dropped entirely.
+fn redact_launch_url(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return "<redacted>".to_string();
+    };
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return "<redacted>".to_string();
+    };
+    let mut out = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    if parsed.path().starts_with("/rdp/") {
+        out.push_str("/rdp/<redacted>/");
+    } else {
+        out.push_str("/<redacted>");
+    }
+    out
 }
 
 fn bastion_session_has_proxy_fields(session: &BastionSessionRecord) -> bool {
@@ -1586,9 +1772,11 @@ mod tests {
 
     use super::{
         active_forwarded_launch_target, active_web_launch_target,
-        bastion_proxy_session_uses_proxy_credentials, normalized_app_type, rdp_file_content,
-        resolve_bastion_browser_launch_url, resolve_request_via_local_forward,
-        should_launch_rdp_assisted_direct,
+        bastion_proxy_session_uses_proxy_credentials, classify_bastion_session,
+        launch_rdp_guac_browser, normalized_app_type, rdp_file_content, rdp_guac_launch_url,
+        redact_launch_url, resolve_bastion_browser_launch_url, resolve_request_via_local_forward,
+        should_launch_rdp_assisted_direct, BastionLaunchKind, BastionLaunchState,
+        RDP_GUAC_BROWSER_MODE,
     };
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1970,6 +2158,241 @@ mod tests {
             resolve_bastion_browser_launch_url(&request, &envelope).as_deref(),
             Some("https://example.internal/")
         );
+    }
+
+    fn rdp_bastion_request() -> crate::protocol::LaunchRequest {
+        crate::protocol::LaunchRequest {
+            app_id: "rdp-app".to_string(),
+            name: None,
+            app_type: "rdp".to_string(),
+            target: "10.10.10.10".to_string(),
+            port: Some(3389),
+            user: None,
+            display: None,
+            launcher: Some("bastion_rdp".to_string()),
+            credential_id: None,
+            temp_token: None,
+        }
+    }
+
+    const GUAC_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn guac_session() -> BastionSessionRecord {
+        BastionSessionRecord {
+            session_id: "s-guac".to_string(),
+            app_id: "rdp-app".to_string(),
+            agent_id: String::new(),
+            profile_id: String::new(),
+            status: "active".to_string(),
+            launch_url: format!("https://bssb.example:1443/rdp/{GUAC_TOKEN}/"),
+            access_token: String::new(),
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            proxy_mode: RDP_GUAC_BROWSER_MODE.to_string(),
+            proxy_host_key_hint: String::new(),
+            expires_at: "2026-12-15T10:30:00Z".to_string(),
+        }
+    }
+
+    fn envelope_with(session: BastionSessionRecord) -> BastionSessionEnvelope {
+        BastionSessionEnvelope {
+            status: "created".to_string(),
+            session: Some(session),
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn rdp_guac_browser_mode_dispatches_to_browser_not_mstsc() {
+        let request = rdp_bastion_request();
+        assert_eq!(
+            classify_bastion_session(&request, &envelope_with(guac_session())),
+            BastionLaunchKind::GuacBrowser
+        );
+        // Mode wins even when the response carries no https URL: the error
+        // surfaces from the browser path, never a fallback to mstsc/direct.
+        let mut no_url = guac_session();
+        no_url.launch_url.clear();
+        assert_eq!(
+            classify_bastion_session(&request, &envelope_with(no_url)),
+            BastionLaunchKind::GuacBrowser
+        );
+        // Case-insensitive, like the other proxy modes.
+        let upper = BastionSessionRecord {
+            proxy_mode: " RDP_GUAC_BROWSER ".to_string(),
+            ..guac_session()
+        };
+        assert_eq!(
+            classify_bastion_session(&request, &envelope_with(upper)),
+            BastionLaunchKind::GuacBrowser,
+        );
+    }
+
+    #[test]
+    fn internal_terminating_broker_still_dispatches_to_mstsc_proxy() {
+        let request = rdp_bastion_request();
+        let broker = BastionSessionRecord {
+            proxy_host: "broker.internal".to_string(),
+            proxy_port: 53390,
+            proxy_username: "broker-user".to_string(),
+            proxy_password: "broker-pass".to_string(),
+            proxy_mode: "rdp_internal_terminating_broker".to_string(),
+            launch_url: String::new(),
+            ..guac_session()
+        };
+        assert_eq!(
+            classify_bastion_session(&request, &envelope_with(broker)),
+            BastionLaunchKind::RdpProxy
+        );
+        let bare = BastionSessionRecord {
+            proxy_mode: String::new(),
+            launch_url: String::new(),
+            ..guac_session()
+        };
+        assert_eq!(
+            classify_bastion_session(&request, &envelope_with(bare)),
+            BastionLaunchKind::RdpAssistedDirect
+        );
+        let unavailable = BastionSessionRecord {
+            proxy_mode: String::new(),
+            launch_url: "https://bssb.example/terminal/x/".to_string(),
+            ..guac_session()
+        };
+        assert_eq!(
+            classify_bastion_session(&request, &envelope_with(unavailable)),
+            BastionLaunchKind::RdpUnavailable
+        );
+    }
+
+    #[test]
+    fn rdp_guac_launch_url_requires_https() {
+        assert_eq!(
+            rdp_guac_launch_url(&guac_session()).unwrap(),
+            format!("https://bssb.example:1443/rdp/{GUAC_TOKEN}/")
+        );
+        for (bad, needle) in [
+            ("", "missing"),
+            ("   ", "missing"),
+            ("http://bssb.example:1443/rdp/abc/", "https"),
+            ("ftp://bssb.example/rdp/abc/", "https"),
+            ("not a url", "https"),
+            ("https://", "https"),
+        ] {
+            let session = BastionSessionRecord {
+                launch_url: bad.to_string(),
+                ..guac_session()
+            };
+            let err = rdp_guac_launch_url(&session).unwrap_err().to_string();
+            assert!(err.contains(needle), "{bad:?} -> {err}");
+            assert!(!err.contains("abc"), "error must not echo the URL: {err}");
+        }
+    }
+
+    #[test]
+    fn redact_launch_url_hides_token_and_query() {
+        assert_eq!(
+            redact_launch_url(&format!(
+                "https://bssb.example:1443/rdp/{GUAC_TOKEN}/?width=1&token={GUAC_TOKEN}"
+            )),
+            "https://bssb.example:1443/rdp/<redacted>/"
+        );
+        assert_eq!(
+            redact_launch_url("https://bssb.example/terminal/abc123/"),
+            "https://bssb.example/<redacted>"
+        );
+        assert_eq!(redact_launch_url("garbage"), "<redacted>");
+        assert!(!redact_launch_url(&guac_session().launch_url).contains(GUAC_TOKEN));
+    }
+
+    #[test]
+    fn rdp_guac_browser_launch_opens_url_and_records_session_without_token() {
+        let _guard = env_lock().lock().expect("lock env");
+        let dir = unique_test_dir();
+        unsafe {
+            std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
+        }
+        let request = rdp_bastion_request();
+        let session = guac_session();
+        let opened = std::cell::RefCell::new(Vec::<String>::new());
+
+        launch_rdp_guac_browser(&request, &session, |url| {
+            opened.borrow_mut().push(url.to_string());
+            Ok(())
+        })
+        .expect("launch");
+
+        assert_eq!(opened.borrow().as_slice(), [session.launch_url.as_str()]);
+        let state = BastionLaunchState::load_default().expect("load state");
+        assert_eq!(state.entries.len(), 1);
+        let entry = &state.entries[0];
+        assert_eq!(entry.session_id, "s-guac");
+        assert_eq!(entry.app_id, "rdp-app");
+        assert_eq!(entry.mode, RDP_GUAC_BROWSER_MODE);
+        assert!(entry.started_at_unix > 0);
+        let raw = fs::read_to_string(super::bastion_launch_state_path().unwrap()).unwrap();
+        assert!(!raw.contains(GUAC_TOKEN), "record must not contain the token");
+        assert!(!raw.contains("/rdp/"), "record must not contain the URL");
+
+        // Relaunch of the same session replaces, not duplicates, the record.
+        launch_rdp_guac_browser(&request, &session, |_| Ok(())).expect("relaunch");
+        assert_eq!(
+            BastionLaunchState::load_default().unwrap().entries.len(),
+            1
+        );
+
+        unsafe {
+            std::env::remove_var("EGUARD_TRAY_DATA_DIR");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rdp_guac_browser_launch_rejects_bad_url_without_opening_or_recording() {
+        let _guard = env_lock().lock().expect("lock env");
+        let dir = unique_test_dir();
+        unsafe {
+            std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
+        }
+        let request = rdp_bastion_request();
+        for bad in ["", "http://bssb.example:1443/rdp/abc/"] {
+            let session = BastionSessionRecord {
+                launch_url: bad.to_string(),
+                ..guac_session()
+            };
+            let opened = std::cell::Cell::new(0);
+            let err = launch_rdp_guac_browser(&request, &session, |_| {
+                opened.set(opened.get() + 1);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(opened.get(), 0, "{bad:?}: browser must not open");
+            assert!(!err.to_string().contains("abc"));
+        }
+        assert!(BastionLaunchState::load_default()
+            .unwrap()
+            .entries
+            .is_empty());
+
+        // Opener failure: error out, nothing recorded.
+        let err = launch_rdp_guac_browser(&request, &guac_session(), |_| {
+            Err(anyhow::anyhow!("ShellExecuteW=2"))
+        })
+        .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("ShellExecuteW=2"), "{chain}");
+        assert!(chain.contains("/rdp/<redacted>/"), "{chain}");
+        assert!(!chain.contains(GUAC_TOKEN), "{chain}");
+        assert!(BastionLaunchState::load_default()
+            .unwrap()
+            .entries
+            .is_empty());
+
+        unsafe {
+            std::env::remove_var("EGUARD_TRAY_DATA_DIR");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn env_lock() -> &'static Mutex<()> {
