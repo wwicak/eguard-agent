@@ -136,6 +136,28 @@ struct PamLaunchEntry {
     client_exe: Option<String>,
 }
 
+/// Browser-rendered bastion session (Guacamole) started by the tray. Written by
+/// the tray (`ztna-bastion-launches.json`); the agent lists it as a session and
+/// ends it on the controller when the user disconnects. Never holds the URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BastionLaunchEntry {
+    session_id: String,
+    #[serde(default)]
+    app_id: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    started_at_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct BastionLaunchState {
+    #[serde(default)]
+    entries: Vec<BastionLaunchEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionEntry {
     session_id: String,
@@ -277,10 +299,14 @@ impl AgentRuntime {
             TrayCommand::Disconnect { session_id } => {
                 // Per-app disconnect: only this session's grant, listener and
                 // routes go away; other sessions stay up.
-                if !self
+                // Browser bastion sessions have no local grant or tunnel session.
+                let bastion = self
+                    .release_bastion_launches(|e| e.session_id == *session_id)
+                    .await;
+                let local = self
                     .close_ztna_session_id(session_id, "disconnected from tray request")
-                    .await
-                {
+                    .await;
+                if bastion == 0 && !local {
                     // Not tracked locally (bastion grant, agent restart, ...):
                     // release it on the controller so the tray entry goes away.
                     let released = self
@@ -291,12 +317,16 @@ impl AgentRuntime {
             }
             TrayCommand::CloseApp { app_id } => {
                 let app_id = app_id.trim();
-                if !app_id.is_empty()
-                    && self
-                        .close_ztna_app(app_id, "disconnected from tray request")
-                        .await
-                        .is_none()
-                {
+                if app_id.is_empty() {
+                    return Ok(());
+                }
+                let bastion = self.release_bastion_launches(|e| e.app_id == app_id).await;
+                // Always runs: it also clears a pending (not yet granted) target.
+                let local = self
+                    .close_ztna_app(app_id, "disconnected from tray request")
+                    .await
+                    .is_some();
+                if bastion == 0 && !local {
                     let released = self
                         .release_controller_sessions(|s| s.app_id == app_id)
                         .await;
@@ -311,7 +341,8 @@ impl AgentRuntime {
                 self.stop_all_ztna_sessions("all sessions disconnected from tray request", false)
                     .await;
                 let released = self.release_controller_sessions(|_| true).await;
-                info!(released, "cleared all ztna targets from disconnect all request");
+                let bastion = self.release_bastion_launches(|_| true).await;
+                info!(released, bastion, "cleared all ztna targets from disconnect all request");
             }
             TrayCommand::DisableTransport => {
                 self.config.transport_mode = "http".to_string();
@@ -444,7 +475,102 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// End tray-recorded browser bastion sessions matching `matches` on the
+    /// controller (`DELETE /api/v1/ztna/bastion-sessions/<id>`). The local
+    /// record is dropped even when the DELETE fails: the controller reaps
+    /// expired sessions itself and a dead row must not pin the tray UI.
+    /// Returns how many records matched.
+    async fn release_bastion_launches<F>(&self, matches: F) -> usize
+    where
+        F: Fn(&BastionLaunchEntry) -> bool,
+    {
+        let Ok(path) = bastion_launch_state_path() else {
+            return 0;
+        };
+        let state = match read_json_or_default::<BastionLaunchState>(&path) {
+            Ok(state) => state,
+            Err(err) => {
+                warn!(error = %err, "bastion launch state unreadable; nothing released");
+                return 0;
+            }
+        };
+        let (matched, retained): (Vec<_>, Vec<_>) =
+            state.entries.into_iter().partition(|entry| matches(entry));
+        if matched.is_empty() {
+            return 0;
+        }
+        if let Err(err) = write_json(&path, &BastionLaunchState { entries: retained }) {
+            warn!(error = %err, "failed to update bastion launch state");
+        }
+        let client = PamHttpClient::new(self.config.ztna_controller_base_url.trim()).ok();
+        for entry in &matched {
+            let Some(client) = client.as_ref() else {
+                warn!(session_id = %entry.session_id, "no controller client; bastion session left to expire");
+                continue;
+            };
+            match timeout(
+                Duration::from_secs(5),
+                client.close_bastion_session(&entry.session_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => info!(
+                    session_id = %entry.session_id,
+                    app_id = %entry.app_id,
+                    mode = %entry.mode,
+                    "bastion session closed on controller from tray request"
+                ),
+                Ok(Err(err)) => warn!(
+                    session_id = %entry.session_id,
+                    app_id = %entry.app_id,
+                    error = %err,
+                    "bastion session close failed; local record dropped, controller will expire it"
+                ),
+                Err(_) => warn!(
+                    session_id = %entry.session_id,
+                    app_id = %entry.app_id,
+                    "bastion session close timed out; local record dropped, controller will expire it"
+                ),
+            }
+        }
+        matched.len()
+    }
+
+    /// Tray-recorded browser bastion sessions as session rows (no local URL,
+    /// no tunnel counters; the controller owns their lifetime).
+    fn bastion_launch_sessions(&self) -> Vec<SessionEntry> {
+        let Ok(path) = bastion_launch_state_path() else {
+            return Vec::new();
+        };
+        read_json_or_default::<BastionLaunchState>(&path)
+            .unwrap_or_default()
+            .entries
+            .into_iter()
+            .map(|entry| SessionEntry {
+                session_id: entry.session_id,
+                app_name: entry.app_id.clone(),
+                app_id: entry.app_id,
+                transport: format!("bastion-{}", entry.mode.trim().to_ascii_lowercase()),
+                status: "active".to_string(),
+                started_at: Some(entry.started_at_unix),
+                last_activity_at: None,
+                last_outcome: None,
+                local_url: None,
+                bytes_tx: None,
+                bytes_rx: None,
+                active_connections: None,
+                tunnel_latency_ms: None,
+            })
+            .collect()
+    }
+
     async fn collect_tray_sessions(&self, now_unix: i64) -> Vec<SessionEntry> {
+        let mut sessions = self.collect_tunnel_tray_sessions(now_unix).await;
+        sessions.extend(self.bastion_launch_sessions());
+        sessions
+    }
+
+    async fn collect_tunnel_tray_sessions(&self, now_unix: i64) -> Vec<SessionEntry> {
         let remote = self.active_ztna_sessions_from_controller(now_unix).await;
         if self.ztna_sessions.is_empty() {
             // Nothing tracked locally (e.g. right after restart): show what the
@@ -675,6 +801,10 @@ fn pam_launch_state_path() -> Result<PathBuf> {
     Ok(tray_data_root()?.join("ztna-pam-launches.json"))
 }
 
+fn bastion_launch_state_path() -> Result<PathBuf> {
+    Ok(tray_data_root()?.join("ztna-bastion-launches.json"))
+}
+
 pub(super) fn dlp_state_path() -> Result<PathBuf> {
     Ok(tray_data_root()?.join("dlp-state.json"))
 }
@@ -862,8 +992,9 @@ mod tests {
     use std::fs;
 
     use super::{
-        bookmark_state_path, command_queue_path, dlp_state_path, read_json_or_default,
-        session_state_path, BookmarkState, DlpTrayState, SessionState, TrayCommand,
+        bastion_launch_state_path, bookmark_state_path, command_queue_path, dlp_state_path,
+        read_json_or_default, session_state_path, write_json, BastionLaunchEntry,
+        BastionLaunchState, BookmarkState, DlpTrayState, SessionState, TrayCommand,
         TrayCommandQueue,
     };
     use crate::config::AgentConfig;
@@ -1511,6 +1642,225 @@ mod tests {
             .upsert(&agent_id, app_id, session)
             .map_err(|(err, _)| err)
             .expect("install session");
+    }
+
+    fn guac_launch(session_id: &str, app_id: &str) -> BastionLaunchEntry {
+        BastionLaunchEntry {
+            session_id: session_id.to_string(),
+            app_id: app_id.to_string(),
+            mode: "rdp_guac_browser".to_string(),
+            target: "10.10.10.10".to_string(),
+            started_at_unix: 1_700_000_000,
+        }
+    }
+
+    fn write_bastion_launches(entries: Vec<BastionLaunchEntry>) {
+        write_json(
+            &bastion_launch_state_path().expect("path"),
+            &BastionLaunchState { entries },
+        )
+        .expect("write bastion launches");
+    }
+
+    fn remaining_bastion_launches() -> Vec<String> {
+        read_json_or_default::<BastionLaunchState>(&bastion_launch_state_path().expect("path"))
+            .expect("read")
+            .entries
+            .into_iter()
+            .map(|e| e.session_id)
+            .collect()
+    }
+
+    /// Minimal HTTP/1.1 server: records every request line, answers 200 `{}`.
+    async fn start_recording_http_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake controller");
+        let addr = listener.local_addr().expect("addr");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(line) = request.lines().next() {
+                        log.lock().unwrap().push(line.to_string());
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn delete_requests(seen: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("DELETE "))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_guac_session_deletes_bastion_session_once_and_forgets_it() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-guac-disconnect");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+        let (base_url, seen) = start_recording_http_server().await;
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        cfg.ztna_controller_base_url = base_url;
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        write_bastion_launches(vec![
+            guac_launch("s-guac", "rdp-app"),
+            guac_launch("s-other", "rdp-other"),
+        ]);
+
+        runtime
+            .apply_tray_command(&TrayCommand::Disconnect {
+                session_id: "s-guac".into(),
+            })
+            .await
+            .expect("disconnect");
+
+        assert_eq!(
+            delete_requests(&seen),
+            vec!["DELETE /api/v1/ztna/bastion-sessions/s-guac HTTP/1.1".to_string()]
+        );
+        assert!(
+            !seen.lock().unwrap().iter().any(|l| l.contains("/tunnel/release")),
+            "guac sessions are not tunnel grants: {:?}",
+            seen.lock().unwrap()
+        );
+        assert_eq!(remaining_bastion_launches(), vec!["s-other".to_string()]);
+
+        // Second disconnect of the same id: nothing recorded, no second DELETE.
+        runtime
+            .apply_tray_command(&TrayCommand::Disconnect {
+                session_id: "s-guac".into(),
+            })
+            .await
+            .expect("disconnect again");
+        assert_eq!(delete_requests(&seen).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_app_and_disconnect_all_release_guac_sessions() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-guac-close-app");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+        let (base_url, seen) = start_recording_http_server().await;
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        cfg.ztna_controller_base_url = base_url;
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        write_bastion_launches(vec![
+            guac_launch("s-a", "rdp-a"),
+            guac_launch("s-b", "rdp-b"),
+            guac_launch("s-c", "rdp-c"),
+        ]);
+
+        runtime
+            .apply_tray_command(&TrayCommand::CloseApp {
+                app_id: "rdp-a".into(),
+            })
+            .await
+            .expect("close app");
+        assert_eq!(
+            delete_requests(&seen),
+            vec!["DELETE /api/v1/ztna/bastion-sessions/s-a HTTP/1.1".to_string()]
+        );
+        assert_eq!(
+            remaining_bastion_launches(),
+            vec!["s-b".to_string(), "s-c".to_string()]
+        );
+
+        runtime
+            .apply_tray_command(&TrayCommand::DisconnectAll)
+            .await
+            .expect("disconnect all");
+        let mut deletes = delete_requests(&seen);
+        deletes.sort();
+        assert_eq!(
+            deletes,
+            vec![
+                "DELETE /api/v1/ztna/bastion-sessions/s-a HTTP/1.1".to_string(),
+                "DELETE /api/v1/ztna/bastion-sessions/s-b HTTP/1.1".to_string(),
+                "DELETE /api/v1/ztna/bastion-sessions/s-c HTTP/1.1".to_string(),
+            ]
+        );
+        assert!(remaining_bastion_launches().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guac_session_is_forgotten_even_when_controller_delete_fails() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-guac-delete-fails");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        cfg.ztna_controller_base_url = "http://127.0.0.1:9".to_string();
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        write_bastion_launches(vec![guac_launch("s-guac", "rdp-app")]);
+
+        runtime
+            .apply_tray_command(&TrayCommand::Disconnect {
+                session_id: "s-guac".into(),
+            })
+            .await
+            .expect("disconnect must not fail on controller error");
+        assert!(remaining_bastion_launches().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tray_session_cache_lists_guac_sessions() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let tray_dir = std::env::temp_dir().join("eguard-agent-tray-guac-cache");
+        let _ = fs::remove_dir_all(&tray_dir);
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+
+        let mut cfg = AgentConfig::default();
+        cfg.ztna_enabled = true;
+        cfg.ztna_controller_base_url = "http://127.0.0.1:9".to_string();
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        install_test_session(&mut runtime, "ssh-prod", "s-ssh", "10.2.0.1", false).await;
+        write_bastion_launches(vec![guac_launch("s-guac", "rdp-app")]);
+
+        runtime
+            .write_tray_session_state(1_700_000_100)
+            .await
+            .expect("write sessions");
+        let state: SessionState =
+            read_json_or_default(&session_state_path().expect("session path")).expect("read");
+        let guac = state
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-guac")
+            .expect("guac session listed");
+        assert_eq!(guac.app_id, "rdp-app");
+        assert_eq!(guac.transport, "bastion-rdp_guac_browser");
+        assert_eq!(guac.status, "active");
+        assert_eq!(guac.started_at, Some(1_700_000_000));
+        assert!(guac.local_url.is_none());
+        assert!(state.sessions.iter().any(|s| s.session_id == "s-ssh"));
     }
 
     async fn start_test_forward() -> ztna::LocalForwardHandle {
