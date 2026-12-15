@@ -1,4 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+// Without the Windows tray/manager modules most UI helpers have no caller.
+#![cfg_attr(not(target_os = "windows"), allow(dead_code, unused_imports, unused_variables))]
 
 mod app;
 mod launcher;
@@ -11,7 +13,20 @@ mod process;
 mod session_lifecycle;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod toast;
+#[cfg(target_os = "windows")]
 mod tray;
+/// The tray icon / event loop depends on Windows-only crates (`tao`, `tray-icon`).
+/// On other hosts only the CLI and the pure launch logic (and its tests) build.
+#[cfg(not(target_os = "windows"))]
+mod tray {
+    pub fn run_windows_tray() -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("the tray icon is only available on Windows"))
+    }
+
+    pub fn claim_tray_instance() -> bool {
+        true
+    }
+}
 #[cfg(target_os = "windows")]
 mod ui;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
