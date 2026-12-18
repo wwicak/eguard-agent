@@ -10,7 +10,15 @@
       Compressed="yes"
       Scope="perMachine">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of eGuard Agent is already installed." />
+    <!-- Remove the old product before installing the new one so every file is replaced. -->
+    <MajorUpgrade Schedule="afterInstallValidate" DowngradeErrorMessage="A newer version of eGuard Agent is already installed." />
+    <!--
+      The agent exe carries no VERSIONINFO and the tray reports the constant crate
+      version, so default MSI file versioning keeps old binaries ("Won't Overwrite:
+      existing file is unversioned but modified" / "equal version"). Force-replace
+      all files on install so an upgrade always lands the new build.
+    -->
+    <Property Id="REINSTALLMODE" Value="amus" />
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ENROLLMENT_TOKEN" Secure="yes" />
