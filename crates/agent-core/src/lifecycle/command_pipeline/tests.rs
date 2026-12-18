@@ -315,20 +315,24 @@ fn uninstall_command_runtime(allow_remote_uninstall: bool) -> super::AgentRuntim
 }
 
 #[test]
-fn remote_uninstall_flag_off_preserves_honest_ack() {
+fn remote_uninstall_flag_off_fails_with_policy_detail() {
     let _guard = crate::test_support::env_lock().lock().expect("env lock");
     let mut runtime = uninstall_command_runtime(false);
     let mut state = response::HostControlState::default();
     let mut exec =
         response::execute_server_command_with_state(ServerCommand::Uninstall, 1, &mut state);
-    let before = (exec.outcome, exec.status, exec.detail.clone());
 
-    runtime.apply_uninstall("{}", &mut exec);
+    runtime.apply_uninstall(
+        r#"{"uninstall_token":"0123456789abcdef0123456789abcdef","auth_token":"test-token"}"#,
+        &mut exec,
+    );
 
-    assert_eq!(exec.outcome, before.0);
-    assert_eq!(exec.status, before.1);
-    assert_eq!(exec.detail, before.2);
-    assert!(exec.detail.contains("not executed"));
+    assert_eq!(exec.outcome, response::CommandOutcome::Ignored);
+    assert_eq!(exec.status, "failed");
+    assert_eq!(
+        exec.detail,
+        "remote uninstall is disabled by policy (response.allow_remote_uninstall=false)"
+    );
 }
 
 #[cfg(target_os = "linux")]

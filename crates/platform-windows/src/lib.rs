@@ -8,6 +8,7 @@ pub mod amsi;
 pub mod compliance;
 pub mod enrichment;
 pub mod etw;
+pub mod installer;
 pub mod inventory;
 pub mod removable_media;
 pub mod response;

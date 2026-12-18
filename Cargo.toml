@@ -74,6 +74,7 @@ features = [
   "Win32_Security_Authorization",
   "Win32_NetworkManagement_WindowsFilteringPlatform",
   "Win32_System_Antimalware",
+  "Win32_System_ApplicationInstallationAndServicing",
   "Win32_System_Registry",
   "Win32_System_Wmi",
   "Win32_Storage_FileSystem",

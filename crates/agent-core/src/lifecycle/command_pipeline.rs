@@ -30,6 +30,7 @@ mod on_demand_scan;
 mod paths;
 mod payloads;
 mod profile_apply;
+mod remote_uninstall;
 mod sanitize;
 #[cfg(test)]
 mod tests;

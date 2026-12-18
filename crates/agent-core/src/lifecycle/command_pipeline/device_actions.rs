@@ -9,6 +9,7 @@ use super::paths::resolve_agent_data_dir;
 use super::payloads::{
     format_device_action_context, parse_device_action_payload, parse_locate_payload,
 };
+use super::remote_uninstall::{decide_remote_uninstall, UninstallDecision, UninstallPlatform};
 use super::AgentRuntime;
 
 impl AgentRuntime {
@@ -53,10 +54,28 @@ impl AgentRuntime {
     }
 
     pub(super) fn apply_uninstall(&mut self, payload_json: &str, exec: &mut CommandExecution) {
-        if !self.config.response.allow_remote_uninstall {
-            return;
+        match decide_remote_uninstall(
+            self.config.response.allow_remote_uninstall,
+            UninstallPlatform::current(),
+            payload_json,
+        ) {
+            UninstallDecision::Reject(detail) => {
+                exec.outcome = CommandOutcome::Ignored;
+                exec.status = "failed";
+                exec.detail = detail;
+            }
+            UninstallDecision::WindowsMsi { token } => apply_uninstall_windows_msi(&token, exec),
+            UninstallDecision::EnrollmentBound => {
+                self.apply_uninstall_enrollment_bound(payload_json, exec)
+            }
         }
+    }
 
+    fn apply_uninstall_enrollment_bound(
+        &mut self,
+        payload_json: &str,
+        exec: &mut CommandExecution,
+    ) {
         // Phase-2 (MITRE T1562.001): enforce enrollment-bound uninstall
         // authorization before any destructive action. The operator must supply
         // the enrollment token this agent was provisioned with as
@@ -137,16 +156,7 @@ impl AgentRuntime {
                 shell_quote(&teardown)
             );
 
-            let dry_run = std::env::var("EGUARD_UNINSTALL_DRY_RUN")
-                .ok()
-                .map(|raw| {
-                    matches!(
-                        raw.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "enabled" | "on"
-                    )
-                })
-                .unwrap_or(false);
-            if dry_run {
+            if uninstall_dry_run_enabled() {
                 exec.outcome = CommandOutcome::Applied;
                 exec.status = "completed";
                 exec.detail = format!("remote uninstall dry-run: would run `{command_display}`");
@@ -323,4 +333,109 @@ impl AgentRuntime {
             )
         };
     }
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+fn uninstall_dry_run_enabled() -> bool {
+    std::env::var("EGUARD_UNINSTALL_DRY_RUN")
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "enabled" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Windows: run `msiexec /x {ProductCode} EGUARD_UNINSTALL_TOKEN="<t>"` detached,
+/// after a short delay so this command's ack is delivered first. The MSI's
+/// deferred `CaAuthorizeUninstall` action consumes the token server-side and
+/// aborts the uninstall (1603) if the token is invalid, expired or reused.
+#[cfg(target_os = "windows")]
+fn apply_uninstall_windows_msi(token: &str, exec: &mut CommandExecution) {
+    use super::remote_uninstall::{
+        is_product_code, msiexec_uninstall_args, redacted_msiexec_command,
+        EGUARD_AGENT_UPGRADE_CODE, REMOTE_UNINSTALL_DELAY_SECS, REMOTE_UNINSTALL_LOG,
+    };
+
+    let Some(product_code) =
+        platform_windows::installer::find_related_product_code(EGUARD_AGENT_UPGRADE_CODE)
+            .filter(|code| is_product_code(code))
+    else {
+        exec.outcome = CommandOutcome::Ignored;
+        exec.status = "failed";
+        exec.detail =
+            "remote uninstall requires an MSI-managed install; eGuard product code not found"
+                .to_string();
+        return;
+    };
+
+    let shown_command = redacted_msiexec_command(&product_code, REMOTE_UNINSTALL_LOG);
+    if uninstall_dry_run_enabled() {
+        exec.outcome = CommandOutcome::Applied;
+        exec.status = "completed";
+        exec.detail = format!("remote uninstall dry-run: would run `{shown_command}`");
+        return;
+    }
+
+    let args = msiexec_uninstall_args(&product_code, token, REMOTE_UNINSTALL_LOG);
+    let spawned = std::thread::Builder::new()
+        .name("eguard-remote-uninstall".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(REMOTE_UNINSTALL_DELAY_SECS));
+            match spawn_detached_msiexec(&args) {
+                Ok(pid) => tracing::warn!(pid, command = %shown_command, "remote uninstall: msiexec started"),
+                Err(err) => tracing::error!(error = %err, command = %shown_command, "remote uninstall: failed to start msiexec"),
+            }
+        });
+    if let Err(err) = spawned {
+        exec.outcome = CommandOutcome::Ignored;
+        exec.status = "failed";
+        exec.detail = format!("remote uninstall scheduling failed: {err}");
+        return;
+    }
+
+    exec.outcome = CommandOutcome::Applied;
+    exec.status = "completed";
+    exec.detail = format!(
+        "remote uninstall initiated: msiexec in ~{REMOTE_UNINSTALL_DELAY_SECS}s (log {REMOTE_UNINSTALL_LOG})"
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_detached_msiexec(raw_args: &str) -> std::io::Result<u32> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const MSIEXEC_EXE: &str = r"C:\Windows\System32\msiexec.exe";
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    let spawn = |flags: u32| {
+        let mut command = Command::new(MSIEXEC_EXE);
+        super::command_utils::mark_internal_command(&mut command);
+        command
+            .raw_arg(raw_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+            .map(|child| child.id())
+    };
+
+    let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    // Breakaway fails with ERROR_ACCESS_DENIED when the service job forbids
+    // it; msiexec still survives the service stop because SCM does not kill
+    // child processes, so fall back to a plain detached spawn.
+    spawn(base | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(base))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_uninstall_windows_msi(_token: &str, exec: &mut CommandExecution) {
+    exec.outcome = CommandOutcome::Ignored;
+    exec.status = "failed";
+    exec.detail = "remote uninstall via MSI is only available on Windows".to_string();
 }
