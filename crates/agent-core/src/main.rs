@@ -4,6 +4,7 @@ mod lifecycle;
 mod platform;
 #[cfg(test)]
 mod test_support;
+mod uninstall_authorize;
 
 use anyhow::Result;
 use std::ffi::OsStr;
@@ -50,6 +51,11 @@ fn main() -> Result<()> {
     {
         println!("{}", effective_agent_version());
         return Ok(());
+    }
+
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if uninstall_authorize::is_invocation(&args) {
+        std::process::exit(uninstall_authorize::run(&args));
     }
 
     #[cfg(target_os = "windows")]

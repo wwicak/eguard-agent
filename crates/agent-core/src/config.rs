@@ -6,10 +6,12 @@ mod env;
 mod file;
 mod load;
 mod paths;
+mod server_addr;
 mod types;
 mod util;
 
 pub use types::{AgentConfig, AgentMode};
+pub(crate) use server_addr::resolve_server_addr_readonly;
 pub(crate) use util::preferred_hostname_env;
 
 // Contract snapshot for acceptance checks that validate security defaults.
