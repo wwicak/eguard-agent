@@ -14,7 +14,7 @@ use tao::window::WindowBuilder;
 use tracing::{error, info};
 use wry::{WebView, WebViewBuilder};
 
-use crate::app::{set_tray_autostart, uninstall_agent_with_token};
+use crate::app::set_tray_autostart;
 use crate::launcher::{
     bookmark_uses_bastion, cleanup_pam_launch, disconnect_session, launch_bookmark,
     launch_launch_request_with_session_fallback, prefers_bastion_launcher, record_launch_failure,
@@ -36,6 +36,7 @@ use crate::ui_model::{
     remember_app_choice, set_favorite, validate_preferences, BookmarkExtrasFile, UiApp,
     MANUAL_CREDENTIAL_ID,
 };
+use crate::uninstall::uninstall_agent_with_token;
 
 /// Environment variable the tray sets to open the manager on a given tab.
 pub const MANAGER_TAB_ENV: &str = "EGUARD_MANAGER_TAB";
@@ -48,10 +49,16 @@ static LAST_ACTION: Mutex<Option<ActionResult>> = Mutex::new(None);
 static DETECTED_CLIENTS: Mutex<Option<Vec<DetectedClient>>> = Mutex::new(None);
 static CONNECTION_TEST: Mutex<Option<ConnectionTest>> = Mutex::new(None);
 static BROWSE_RESULT: Mutex<Option<BrowseResult>> = Mutex::new(None);
+static UNINSTALL_STATUS: Mutex<Option<UninstallStatus>> = Mutex::new(None);
 /// Manager window handle, used as the owner of the file-open dialog.
 static MANAGER_HWND: Mutex<Option<isize>> = Mutex::new(None);
 
 pub fn open_management_window() -> Result<()> {
+    open_management_window_on(std::env::var(MANAGER_TAB_ENV).ok())
+}
+
+/// Open the manager on `tab` (unknown or missing tabs fall back to Applications).
+pub fn open_management_window_on(tab: Option<String>) -> Result<()> {
     let event_loop = EventLoopBuilder::<String>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -73,12 +80,17 @@ pub fn open_management_window() -> Result<()> {
         .join("tray-webview");
     let _ = fs::create_dir_all(&data_dir);
     let mut web_context = wry::WebContext::new(Some(data_dir));
-    let initial_tab = std::env::var(MANAGER_TAB_ENV)
-        .ok()
+    let initial_tab = tab
         .filter(|tab| {
             matches!(
                 tab.as_str(),
-                "applications" | "sessions" | "device" | "settings" | "diagnostic" | "logs"
+                "applications"
+                    | "sessions"
+                    | "device"
+                    | "settings"
+                    | "diagnostic"
+                    | "logs"
+                    | "uninstall"
             )
         })
         .unwrap_or_else(|| "applications".to_string());
@@ -162,6 +174,7 @@ fn dispatch_ipc(request: UiRequest) -> Result<Option<String>> {
         }
         UiRequest::ExportLogs => return export_logs().map(Some),
         UiRequest::BrowseExecutable { proto, client } => browse_executable(proto, client)?,
+        UiRequest::UninstallWithToken { token } => start_uninstall(token),
         other => dispatch_legacy_ipc(other)?,
     }
     Ok(None)
@@ -175,7 +188,6 @@ fn dispatch_legacy_ipc(request: UiRequest) -> Result<()> {
         UiRequest::Disconnect { session_id } => disconnect_session(&session_id)?,
         UiRequest::DisconnectAll => disconnect_all_sessions()?,
         UiRequest::AcknowledgeDlp { detected_at_unix } => acknowledge_dlp(detected_at_unix)?,
-        UiRequest::UninstallWithToken { token } => uninstall_agent_with_token(&token)?,
         _ => {}
     }
     Ok(())
@@ -383,6 +395,39 @@ fn report_launch_outcome(
             record_launch_failure(app_id, target, launcher, err);
             notify_toast(launch_outcome_toast(app_name, Err(&message)));
         }
+    }
+}
+
+/// Run the elevated, blocking msiexec uninstall off the UI thread; the page
+/// polls `uninstall_status`. The token is moved into the worker and dropped.
+fn start_uninstall(token: String) {
+    {
+        let mut slot = lock(&UNINSTALL_STATUS);
+        if slot.as_ref().is_some_and(|status| status.running) {
+            return;
+        }
+        *slot = Some(UninstallStatus::running());
+    }
+    let spawned = std::thread::Builder::new()
+        .name("eguard-uninstall".into())
+        .spawn(move || {
+            let status = match uninstall_agent_with_token(&token) {
+                Ok(outcome) => {
+                    info!(?outcome, "token-gated uninstall finished");
+                    UninstallStatus::finished(outcome.is_success(), outcome.message())
+                }
+                Err(err) => {
+                    error!(error = %err, "token-gated uninstall could not run");
+                    UninstallStatus::finished(false, format!("{err:#}"))
+                }
+            };
+            *lock(&UNINSTALL_STATUS) = Some(status);
+        });
+    if spawned.is_err() {
+        *lock(&UNINSTALL_STATUS) = Some(UninstallStatus::finished(
+            false,
+            "Could not start the uninstaller.".to_string(),
+        ));
     }
 }
 
@@ -861,6 +906,34 @@ struct BrowseResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct UninstallStatus {
+    running: bool,
+    ok: bool,
+    message: String,
+    at_unix: i64,
+}
+
+impl UninstallStatus {
+    fn running() -> Self {
+        Self {
+            running: true,
+            ok: false,
+            message: "Waiting for Administrator approval and the Windows Installer…".to_string(),
+            at_unix: now_unix(),
+        }
+    }
+
+    fn finished(ok: bool, message: String) -> Self {
+        Self {
+            running: false,
+            ok,
+            message,
+            at_unix: now_unix(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct ConnectionCheck {
     name: String,
     ok: bool,
@@ -907,6 +980,7 @@ struct UiState {
     connection_test: Option<ConnectionTest>,
     last_action: Option<ActionResult>,
     browse_result: Option<BrowseResult>,
+    uninstall_status: Option<UninstallStatus>,
     pending_requests: Vec<LaunchRequestEntry>,
     command_queue_depth: usize,
     dlp: DlpState,
@@ -1057,6 +1131,7 @@ fn load_ui_state() -> UiState {
         connection_test: lock(&CONNECTION_TEST).clone(),
         last_action: lock(&LAST_ACTION).clone(),
         browse_result: lock(&BROWSE_RESULT).clone(),
+        uninstall_status: lock(&UNINSTALL_STATUS).clone(),
         pending_requests,
         command_queue_depth,
         dlp,

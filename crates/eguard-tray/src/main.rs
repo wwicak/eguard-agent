@@ -29,6 +29,7 @@ mod tray {
 }
 #[cfg(target_os = "windows")]
 mod ui;
+mod uninstall;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod ui_model;
 
@@ -63,8 +64,16 @@ use state::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "Eguard ZTNA", about = "Eguard ZTNA tray helper")]
+#[command(
+    name = "Eguard ZTNA",
+    about = "Eguard ZTNA tray helper",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    /// Open the manager on the Uninstall tab (Apps & features entry point).
+    /// Runs even when a tray instance is already active; exits on close.
+    #[arg(long)]
+    uninstall: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -148,6 +157,10 @@ async fn real_main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let _ = ensure_start_menu_shortcut();
     let cli = Cli::parse();
+    if cli.uninstall {
+        detach_std_handles_for_gui();
+        return open_uninstall_ui();
+    }
     let command = cli.command.unwrap_or(Command::Tray);
     if command.is_gui() {
         detach_std_handles_for_gui();
@@ -423,6 +436,17 @@ fn open_management_ui() -> Result<()> {
     }
 }
 
+fn open_uninstall_ui() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        return ui::open_management_window_on(Some("uninstall".to_string()));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(anyhow!("uninstall is only available on Windows"))
+    }
+}
+
 fn print_paths() -> Result<()> {
     println!("bookmark_cache={}", bookmark_cache_path()?.display());
     println!("session_state={}", session_state_path()?.display());
@@ -567,4 +591,23 @@ fn ensure_background_tray() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_flag_parses_without_subcommand() {
+        let cli = Cli::try_parse_from(["eguard-tray.exe", "--uninstall"]).unwrap();
+        assert!(cli.uninstall);
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn uninstall_flag_conflicts_with_subcommands() {
+        assert!(Cli::try_parse_from(["eguard-tray.exe", "--uninstall", "tray"]).is_err());
+        let cli = Cli::try_parse_from(["eguard-tray.exe", "tray"]).unwrap();
+        assert!(!cli.uninstall);
+    }
 }

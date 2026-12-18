@@ -157,7 +157,7 @@ input[type=text], input[type=password], input:not([type]), select { border:1px s
   </section>
 
   <section id="uninstall" class="tab">
-    <section class="card"><h2>Uninstall eGuard Agent</h2><div class="content"><div class="uninstall-warning"><h3>Protected removal</h3><div>Uninstalling removes eGuard protection from this device. Continue only if you are authorized to remove the endpoint agent.</div></div><p>Paste the one-time uninstall token sent by your administrator. It is validated and consumed by eGuard before removal begins.</p><label for="uninstallToken">One-time uninstall token</label><div style="display:flex;gap:8px;margin-top:5px"><input id="uninstallToken" type="password" autocomplete="off" placeholder="Paste token" style="flex:1;min-width:0"><button class="danger" onclick="uninstallWithToken()">Uninstall Agent</button></div><div id="uninstallMessage" class="muted" style="margin-top:8px"></div></div></section>
+    <section class="card"><h2>Uninstall eGuard Agent</h2><div class="content"><div class="uninstall-warning"><h3>Protected removal</h3><div>Uninstalling removes eGuard protection from this device. Continue only if you are authorized to remove the endpoint agent.</div></div><p>Enter the one-time uninstall token from your administrator. Windows Installer validates and consumes it with the eGuard server before anything is removed.</p><label for="uninstallToken">One-time uninstall token</label><div style="display:flex;gap:8px;margin-top:5px"><input id="uninstallToken" type="password" autocomplete="off" placeholder="Paste token" style="flex:1;min-width:0"><button id="uninstallButton" class="danger" onclick="uninstallWithToken()">Uninstall Agent</button></div><div id="uninstallMessage" class="muted" style="margin-top:8px"></div></div></section>
   </section>
   <div style="height:16px"></div>
 </main>
@@ -183,7 +183,8 @@ function copyLogs(){ const text = Array.from(document.querySelectorAll('#logbox 
 function retryApp(id){ const now=Date.now(); const until=retryUntil.get(id)||0; if(now < until) return; optimistic.delete(id); retryUntil.set(id, now + 10000); send({type:'retry_app', app_id:id}); }
 function disconnectSession(id){ disconnecting.set(id, Date.now()); render(); send({type:'disconnect', session_id:id}); }
 function acknowledgeDlp(detectedAt){ send({type:'acknowledge_dlp', detected_at_unix:detectedAt}); }
-function uninstallWithToken(){ const token=$('uninstallToken').value.trim(); if(!token){ $('uninstallMessage').textContent='Enter the one-time token from your administrator.'; return; } if(!confirm('Uninstall eGuard Agent from this device? The token will be consumed and this cannot be undone.')) return; $('uninstallMessage').textContent='Requesting Administrator approval…'; send({type:'uninstall_with_token', token}); }
+function uninstallWithToken(){ const input=$('uninstallToken'); const token=input.value.trim(); if(!token){ $('uninstallMessage').textContent='Enter the one-time uninstall token from your administrator.'; return; } if(!confirm('Uninstall eGuard Agent from this device? The token will be consumed and this cannot be undone.')) return; input.value=''; $('uninstallMessage').textContent='Requesting Administrator approval…'; send({type:'uninstall_with_token', token}); }
+function renderUninstall(){ const u=S && S.uninstall_status; const btn=$('uninstallButton'), msg=$('uninstallMessage'); if(!btn || !msg) return; btn.disabled=!!(u && u.running); if(!u) return; msg.textContent=u.message; msg.className=u.running ? 'muted' : (u.ok ? '' : 'errorbox'); }
 function age(s){ return s == null ? 'n/a' : (s < 60 ? s + 's ago' : Math.round(s/60) + 'm ago'); }
 function table(rows, empty){ return rows.length ? '<table>'+rows.join('')+'</table>' : '<div class="muted">'+empty+'</div>'; }
 function fmtBytes(n){ n = Number(n||0); const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024 && i<u.length-1){ n/=1024; i++; } return (i ? n.toFixed(1) : String(n))+' '+u[i]; }
@@ -441,7 +442,7 @@ function renderDiagAndLogs(){
 }
 function render(){
   if(!S){ $('status').innerHTML='<div class="errorbox">Failed to load state.</div>'; return; }
-  renderBanner(); renderStatus(); renderApps(); renderSessions(); renderDevice();
+  renderBanner(); renderStatus(); renderApps(); renderSessions(); renderDevice(); renderUninstall();
 }
 window.__EGUARD_SET_STATE = function(s){
   if(!s){ S=null; render(); return; }
