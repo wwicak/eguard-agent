@@ -129,6 +129,9 @@
       <!-- Apps &amp; features entry. Uninstall opens the tray token dialog,
            which runs the token-gated msiexec /x. -->
       <Component Id="CmpUninstallEntry" Guid="*">
+        <!-- Remove the whole key on uninstall: older bootstrap installs wrote extra
+             values here, which otherwise leave a dead Apps & features entry. -->
+        <RemoveRegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\eGuardAgent" Action="removeOnUninstall" />
         <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\eGuardAgent">
           <RegistryValue Name="DisplayName" Type="string" Value="eGuard Endpoint Security Agent" KeyPath="yes" />
           <RegistryValue Name="DisplayVersion" Type="string" Value="[ProductVersion]" />
