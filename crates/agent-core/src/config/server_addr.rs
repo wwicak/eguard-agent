@@ -121,7 +121,8 @@ mod tests {
 
     #[test]
     fn agent_conf_server_section_overrides_agent_section() {
-        let conf = "[agent]\nserver = \"old:1\"\n[server]\naddress = \"edr.example\"\ngrpc_port = 50052\n";
+        let conf =
+            "[agent]\nserver = \"old:1\"\n[server]\naddress = \"edr.example\"\ngrpc_port = 50052\n";
         assert_eq!(
             resolve_server_addr_from_sources(Some(conf), None, None, false).as_deref(),
             Some("edr.example:50052")
@@ -169,7 +170,10 @@ mod tests {
 
     #[test]
     fn nothing_configured_yields_none() {
-        assert_eq!(resolve_server_addr_from_sources(None, None, None, false), None);
+        assert_eq!(
+            resolve_server_addr_from_sources(None, None, None, false),
+            None
+        );
         assert_eq!(
             resolve_server_addr_from_sources(Some("not toml ["), None, Some("  ".into()), false),
             None

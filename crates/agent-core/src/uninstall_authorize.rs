@@ -275,7 +275,12 @@ fn classify(attempt: &Attempt) -> Verdict {
 fn server_error_suffix(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| value.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+        })
         .filter(|code| {
             code.len() <= 64
                 && code
@@ -457,7 +462,11 @@ mod tests {
             });
             assert_eq!(out.code, ExitCode::Rejected);
             assert_eq!(calls, 1, "a rejected token must not be retried");
-            assert!(out.reason.contains("invalid_uninstall_token"), "{}", out.reason);
+            assert!(
+                out.reason.contains("invalid_uninstall_token"),
+                "{}",
+                out.reason
+            );
         }
     }
 
