@@ -80,6 +80,9 @@ message RestoreQuarantineParams {
 message UninstallParams {
   string auth_token = 1;
   bool wipe_data = 2;
+  // One-time server-issued uninstall token (Windows). Consumed by the MSI
+  // custom action via the uninstall-token validate endpoint.
+  string uninstall_token = 3;
 }
 
 message DeviceActionParams {

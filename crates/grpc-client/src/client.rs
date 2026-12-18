@@ -1292,7 +1292,8 @@ fn from_pb_server_command(command: pb::ServerCommand) -> CommandEnvelope {
         .to_string(),
         Some(pb::server_command::Params::Uninstall(params)) => json!({
             "auth_token": params.auth_token,
-            "wipe_data": params.wipe_data
+            "wipe_data": params.wipe_data,
+            "uninstall_token": params.uninstall_token
         })
         .to_string(),
         Some(pb::server_command::Params::Lock(params)) => {

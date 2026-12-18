@@ -296,3 +296,26 @@ fn default_agent_version_prefers_environment_override() {
         agent_version::current_agent_version()
     );
 }
+
+#[test]
+fn server_command_conversion_carries_uninstall_token() {
+    let pb_command = pb::ServerCommand {
+        command_id: "cmd-uninstall".to_string(),
+        command_type: pb::CommandType::Uninstall as i32,
+        params: Some(pb::server_command::Params::Uninstall(pb::UninstallParams {
+            auth_token: String::new(),
+            wipe_data: false,
+            uninstall_token: "uninstall-token-value-0001".to_string(),
+        })),
+        ..pb::ServerCommand::default()
+    };
+
+    let out = from_pb_server_command(pb_command);
+    assert_eq!(out.command_type, "uninstall");
+    let payload: serde_json::Value =
+        serde_json::from_str(&out.payload_json).expect("valid uninstall payload json");
+    assert_eq!(
+        payload.get("uninstall_token").and_then(|v| v.as_str()),
+        Some("uninstall-token-value-0001")
+    );
+}
