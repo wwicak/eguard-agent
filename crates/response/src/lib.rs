@@ -90,7 +90,10 @@ impl Default for ResponseConfig {
         Self {
             autonomous_response: false,
             dry_run: false,
-            allow_remote_uninstall: false,
+            // Windows: a remote uninstall only proceeds with a server-issued,
+            // approval-gated, one-time token that the MSI custom action
+            // consumes, so enabling the command path is safe by default.
+            allow_remote_uninstall: cfg!(target_os = "windows"),
             max_kills_per_minute: 10,
             max_quarantines_per_minute: 5,
             auto_isolation: AutoIsolationPolicy::default(),

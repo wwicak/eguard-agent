@@ -630,3 +630,13 @@ impl Drop for SystemEnvReset {
         }
     }
 }
+
+#[test]
+fn remote_uninstall_default_is_enabled_only_on_windows() {
+    let config = ResponseConfig::default();
+    assert_eq!(
+        config.allow_remote_uninstall,
+        cfg!(target_os = "windows"),
+        "remote uninstall must default on only for Windows (token + MSI gated)"
+    );
+}
