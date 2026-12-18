@@ -16,6 +16,53 @@
     <Property Id="ENROLLMENT_TOKEN" Secure="yes" />
     <Property Id="SERVER_URL" Secure="yes" />
 
+    <!--
+      Protected uninstall. Every removal path (Respond Center remote command,
+      tray Manage > Uninstall, Apps & features) runs
+        msiexec /x {ProductCode} EGUARD_UNINSTALL_TOKEN=<one-time token>
+      and CaAuthorizeUninstall below is the single enforcement point: it runs
+      `eguard-agent.exe uninstall-authorize`, which consumes the token with the
+      server. A missing/invalid/expired/used token (or an unreachable server)
+      fails the action, so the uninstall rolls back before services are
+      stopped or files removed (msiexec exit 1603).
+      Secure: the value must reach the elevated server-side execution.
+      Hidden: the value is kept out of the verbose log (MsiHiddenProperties).
+    -->
+    <Property Id="EGUARD_UNINSTALL_TOKEN" Secure="yes" Hidden="yes" />
+
+    <!-- Hide the MSI's own ARP entry; the HKLM Uninstall\eGuardAgent entry
+         (RegUninstallEntry) routes Apps & features to the tray token dialog. -->
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
+
+    <!--
+      Deferred + Impersonate="no": runs as LocalSystem inside the elevated
+      install script, so it can read the admin-only C:\ProgramData\eGuard
+      config and cannot be skipped by the requesting user. Native EXE custom
+      action (type 18, FileRef) instead of WixQuietExec: no WiX extension is
+      needed and HideTarget keeps the formatted command line (which carries
+      the token) out of the log. The deferred target is formatted when the
+      action is scheduled, so the token property is resolved without a
+      separate CustomActionData set-property action.
+      Return="check": any non-zero exit (2 rejected, 3 unreachable, 4 no
+      config) aborts the uninstall.
+    -->
+    <CustomAction
+        Id="CaAuthorizeUninstall"
+        FileRef="FilAgentExe"
+        ExeCommand="uninstall-authorize --token &quot;[EGUARD_UNINSTALL_TOKEN]&quot;"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check"
+        HideTarget="yes" />
+
+    <InstallExecuteSequence>
+      <!-- Full removal only; a MajorUpgrade removing the old product is not gated. -->
+      <Custom
+          Action="CaAuthorizeUninstall"
+          After="InstallInitialize"
+          Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="eGuard" />
     </StandardDirectory>
@@ -32,6 +79,7 @@
     <Feature Id="MainFeature" Title="eGuard Agent" Level="1">
       <ComponentGroupRef Id="AgentComponents" />
       <ComponentGroupRef Id="TrayComponents" />
+      <ComponentGroupRef Id="UninstallComponents" />
       <ComponentGroupRef Id="DataFolders" />
     </Feature>
   </Package>
@@ -60,6 +108,29 @@
     <ComponentGroup Id="TrayComponents" Directory="INSTALLFOLDER">
       <Component Id="CmpTrayExe" Guid="*">
         <File Id="FilTrayExe" Source="$(var.TrayExePath)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="UninstallComponents" Directory="INSTALLFOLDER">
+      <Component Id="CmpUninstallScript" Guid="*">
+        <File Id="FilUninstallScript" Source="$(sys.SOURCEFILEDIR)uninstall.ps1" Name="uninstall.ps1" KeyPath="yes" />
+      </Component>
+
+      <!-- Apps &amp; features entry. Uninstall opens the tray token dialog,
+           which runs the token-gated msiexec /x. -->
+      <Component Id="CmpUninstallEntry" Guid="*">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\eGuardAgent">
+          <RegistryValue Name="DisplayName" Type="string" Value="eGuard Endpoint Security Agent" KeyPath="yes" />
+          <RegistryValue Name="DisplayVersion" Type="string" Value="[ProductVersion]" />
+          <RegistryValue Name="Publisher" Type="string" Value="eGuard" />
+          <RegistryValue Name="DisplayIcon" Type="string" Value="[#FilTrayExe]" />
+          <RegistryValue Name="InstallLocation" Type="string" Value="[INSTALLFOLDER]" />
+          <RegistryValue Name="UninstallString" Type="string" Value="&quot;[INSTALLFOLDER]eguard-tray.exe&quot; --uninstall" />
+          <RegistryValue Name="NoModify" Type="integer" Value="1" />
+          <RegistryValue Name="NoRepair" Type="integer" Value="1" />
+        </RegistryKey>
       </Component>
     </ComponentGroup>
   </Fragment>

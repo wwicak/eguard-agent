@@ -1,254 +1,141 @@
 param(
     [string]$UninstallToken = '',
+    [switch]$Quiet,
     [switch]$KeepData,
     [switch]$KeepProgramFiles
 )
 
+# Token-gated uninstall of the eGuard Windows agent.
+#
+# This script does not validate the token itself. It runs
+#   msiexec /x {ProductCode} EGUARD_UNINSTALL_TOKEN="<token>"
+# and the MSI's deferred CaAuthorizeUninstall custom action consumes the
+# one-time token with the eGuard server before anything is removed. A rejected
+# token rolls the uninstall back (msiexec exit 1603). Leftover cleanup only
+# runs after msiexec succeeded. The token is never written to output or logs.
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$serviceName = 'eGuardAgent'
+$upgradeCode = '{6D7F74EE-4F2E-4B90-BB77-9D1B8E4E8A11}'
 $displayName = 'eGuard Endpoint Security Agent'
-$publisher = 'eGuard'
+$serviceName = 'eGuardAgent'
 $programDataRoot = 'C:\ProgramData\eGuard'
 $installRoot = 'C:\Program Files\eGuard'
 $trayProcessName = 'eguard-tray'
 $trayRunKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $trayProtocolKeyPath = 'HKCU:\Software\Classes\eguard-ztna'
 $trayShortcutPath = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Eguard ZTNA.lnk'
-$serverHost = [string]$env:EGUARD_SERVER_HOST
-
-function Invoke-WithInsecureHttps {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Uri,
-
-        [Parameter(Mandatory = $true)]
-        [scriptblock]$Operation
-    )
-
-    if ($PSVersionTable.PSVersion.Major -ge 6) {
-        return & $Operation
-    }
-
-    if ($Uri -notmatch '^https://') {
-        return & $Operation
-    }
-
-    $previousCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
-    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-
-    try {
-        return & $Operation
-    } finally {
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $previousCallback
-        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
-    }
-}
-
-function Invoke-UninstallTokenValidation {
-    if ([string]::IsNullOrWhiteSpace($UninstallToken)) {
-        throw 'UninstallToken is required. Request a server-issued uninstall token first.'
-    }
-    if ([string]::IsNullOrWhiteSpace($serverHost)) {
-        throw 'EGUARD_SERVER_HOST is required to validate the uninstall token.'
-    }
-
-    $uri = "https://${serverHost}:1443/api/v1/agent-install/uninstall-token/validate"
-    try {
-        $response = Invoke-WithInsecureHttps -Uri $uri -Operation {
-            $requestBody = @{ token = $UninstallToken } | ConvertTo-Json -Compress
-            $invokeParams = @{
-                Uri         = $uri
-                Method      = 'Post'
-                Headers     = @{ 'X-Uninstall-Token' = $UninstallToken; 'X-Enrollment-Token' = $UninstallToken }
-                ContentType = 'application/json'
-                Body        = $requestBody
-            }
-
-            if ($PSVersionTable.PSVersion.Major -ge 6) {
-                $invokeParams.SkipCertificateCheck = $true
-            }
-
-            Invoke-RestMethod @invokeParams
-        }
-    } catch {
-        throw "Failed to validate uninstall token: $($_.Exception.Message)"
-    }
-
-    if ($null -eq $response -or [string]$response.status -ne 'validated') {
-        throw 'Server rejected uninstall token.'
-    }
-}
+$logPath = Join-Path $env:TEMP 'eguard-uninstall.log'
 
 function Write-Step([string]$Message) {
     Write-Host "[eGuard-uninstall] $Message"
 }
 
-function Remove-PathIfExists([string]$Path, [string]$Description) {
-    if (Test-Path -LiteralPath $Path) {
-        try {
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-            Write-Step "Removed ${Description}: ${Path}"
-        } catch {
-            Write-Step "Initial delete failed for ${Description}: $($_.Exception.Message)"
-            Get-Process -Name 'eguard-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Get-Process -Name 'eguard-tray' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Get-Process -Name 'msiexec' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
-            try {
-                Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-                Write-Step "Removed ${Description} after retry: ${Path}"
-            } catch {
-                if (Test-Path -LiteralPath $Path) {
-                    $leaf = Split-Path -Path $Path -Leaf
-                    $parent = Split-Path -Path $Path -Parent
-                    if ([string]::IsNullOrWhiteSpace($parent)) {
-                        $parent = '.'
-                    }
-                    $renamed = Join-Path $parent ("{0}.leftover-{1}" -f $leaf, [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-                    try {
-                        Rename-Item -LiteralPath $Path -NewName (Split-Path -Path $renamed -Leaf) -ErrorAction Stop
-                        Write-Step "Renamed locked ${Description} for later cleanup: ${renamed}"
-                    } catch {
-                        Write-Step "Failed to remove ${Description}: $($_.Exception.Message)"
-                    }
-                }
-            }
+function Get-NormalizedToken([string]$Raw) {
+    $token = $Raw.Trim().Trim('"', "'").Trim()
+    if ([string]::IsNullOrEmpty($token)) {
+        throw 'UninstallToken is required. Enter the one-time uninstall token from your administrator.'
+    }
+    # The token is double-quoted on the msiexec command line.
+    if ($token.Length -gt 256 -or $token -notmatch '^[\x21-\x7E]+$' -or $token.Contains('"') -or $token.Contains('\')) {
+        throw 'UninstallToken contains invalid characters.'
+    }
+    return $token
+}
+
+function Get-ProductCode {
+    try {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        foreach ($code in $installer.RelatedProducts($upgradeCode)) {
+            if ($code -match '^\{[0-9A-Fa-f-]{36}\}$') { return $code }
         }
-    } else {
+    } catch {
+        Write-Step "Windows Installer lookup failed ($($_.Exception.Message)); scanning registry"
+    }
+    foreach ($root in @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+        $match = Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue |
+            Where-Object { $_.PSChildName -match '^\{[0-9A-Fa-f-]{36}\}$' } |
+            Where-Object { [string]($_.GetValue('DisplayName')) -eq $displayName } |
+            Select-Object -First 1
+        if ($null -ne $match) { return $match.PSChildName }
+    }
+    return $null
+}
+
+function Remove-PathIfExists([string]$Path, [string]$Description) {
+    if (-not (Test-Path -LiteralPath $Path)) {
         Write-Step "Already absent: ${Path}"
+        return
+    }
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        Write-Step "Removed ${Description}: ${Path}"
+    } catch {
+        Write-Step "Failed to remove ${Description}: $($_.Exception.Message)"
     }
 }
 
 function Remove-RegistryValueIfExists([string]$Path, [string]$Name, [string]$Description) {
-    if (Test-Path -LiteralPath $Path) {
+    if ((Test-Path -LiteralPath $Path) -and
+        $null -ne (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue)) {
         try {
-            $existing = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
-            if ($null -ne $existing) {
-                Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
-                Write-Step "Removed ${Description}: ${Path}\\${Name}"
-                return
-            }
+            Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
+            Write-Step "Removed ${Description}: ${Path}\${Name}"
         } catch {
             Write-Step "Failed to remove ${Description}: $($_.Exception.Message)"
-            return
         }
+        return
     }
-    Write-Step "Already absent: ${Path}\\${Name}"
+    Write-Step "Already absent: ${Path}\${Name}"
 }
 
-function Get-AgentUninstallEntry {
-    $roots = @(
-        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    )
-
-    $entries = foreach ($root in $roots) {
-        Get-ItemProperty -Path $root -ErrorAction SilentlyContinue
-    }
-
-    $entries |
-        Where-Object {
-            $displayProp = $_.PSObject.Properties['DisplayName']
-            $publisherProp = $_.PSObject.Properties['Publisher']
-            $installLocationProp = $_.PSObject.Properties['InstallLocation']
-
-            $entryDisplayName = if ($null -ne $displayProp) { [string]$displayProp.Value } else { '' }
-            $entryPublisher = if ($null -ne $publisherProp) { [string]$publisherProp.Value } else { '' }
-            $entryInstallLocation = if ($null -ne $installLocationProp) { [string]$installLocationProp.Value } else { '' }
-
-            $entryDisplayName -eq $displayName -or
-            ($entryPublisher -eq $publisher -and $entryInstallLocation -like "$installRoot*")
-        } |
-        Select-Object -First 1
-}
-
-function Get-MsiProductCode([object]$Entry) {
-    if ($null -eq $Entry) {
-        return $null
-    }
-
-    if ($Entry.PSChildName -match '^\{[0-9A-Fa-f\-]+\}$') {
-        return $Entry.PSChildName
-    }
-
-    $uninstallString = [string]$Entry.UninstallString
-    if ($uninstallString -match '\{[0-9A-Fa-f\-]+\}') {
-        return $matches[0]
-    }
-
-    return $null
-}
-
-$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($currentIdentity)
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Administrator privileges are required to uninstall eGuard Agent.'
 }
 
-Write-Step 'Discovering installed eGuard Agent package'
-Write-Step 'Validating server-issued uninstall token'
-Invoke-UninstallTokenValidation
-$uninstallEntry = Get-AgentUninstallEntry
-$productCode = Get-MsiProductCode -Entry $uninstallEntry
+if ([string]::IsNullOrWhiteSpace($UninstallToken) -and -not $Quiet.IsPresent -and [Environment]::UserInteractive) {
+    $secure = Read-Host -Prompt 'One-time uninstall token' -AsSecureString
+    $UninstallToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+        [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+}
+$token = Get-NormalizedToken $UninstallToken
 
-if ($null -ne $uninstallEntry -and -not [string]::IsNullOrWhiteSpace($productCode)) {
-    Write-Step "Running MSI uninstall for product $productCode"
-    $msiArgs = @('/x', $productCode, '/qn', '/norestart')
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
-    if ($process.ExitCode -ne 0) {
-        throw "msiexec uninstall failed with exit code $($process.ExitCode)"
-    }
-    Write-Step 'MSI uninstall completed'
-} elseif ($null -ne $uninstallEntry -and -not [string]::IsNullOrWhiteSpace([string]$uninstallEntry.QuietUninstallString)) {
-    Write-Step 'Running quiet uninstall command from registry metadata'
-    $process = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', ([string]$uninstallEntry.QuietUninstallString) -Wait -PassThru
-    if ($process.ExitCode -ne 0) {
-        throw "Quiet uninstall command failed with exit code $($process.ExitCode)"
-    }
-    Write-Step 'Quiet uninstall completed'
-} else {
-    Write-Step 'No installed MSI entry found; proceeding with leftover cleanup only'
+Write-Step 'Discovering installed eGuard Agent package'
+$productCode = Get-ProductCode
+if ([string]::IsNullOrWhiteSpace($productCode)) {
+    throw 'eGuard Agent MSI product not found; nothing was uninstalled.'
 }
 
-Write-Step 'Stopping and removing any leftover Windows service state'
+$uiLevel = if ($Quiet.IsPresent -or -not [Environment]::UserInteractive) { '/qn' } else { '/qb' }
+$msiArgs = "/x $productCode EGUARD_UNINSTALL_TOKEN=`"$token`" $uiLevel /norestart /l*v `"$logPath`""
+Write-Step "Running: msiexec.exe /x $productCode EGUARD_UNINSTALL_TOKEN=<redacted> $uiLevel /norestart /l*v `"$logPath`""
+$process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $msiArgs -Wait -PassThru
+$token = $null
+$UninstallToken = $null
+
+switch ($process.ExitCode) {
+    0 { Write-Step 'MSI uninstall completed' }
+    3010 { Write-Step 'MSI uninstall completed; restart required to finish removal' }
+    1641 { Write-Step 'MSI uninstall completed; restart initiated' }
+    1603 { throw "Uninstall was refused: token invalid, expired or already used (or server unreachable). See $logPath" }
+    1602 { throw 'Uninstall was cancelled.' }
+    1618 { throw 'Another installation is in progress. Try again when it finishes.' }
+    default { throw "msiexec uninstall failed with exit code $($process.ExitCode). See $logPath" }
+}
+
+Write-Step 'Cleaning up leftovers'
 $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($null -ne $service) {
-    if ($service.Status -ne 'Stopped') {
-        Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
-        try {
-            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-        } catch {
-            Write-Step "Service stop timed out; force-terminating eguard-agent.exe and continuing cleanup"
-            Get-Process -Name 'eguard-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
-        }
-    }
-
-    $deleteProcess = Start-Process -FilePath 'sc.exe' -ArgumentList 'delete', $serviceName -Wait -PassThru -NoNewWindow
-    if ($deleteProcess.ExitCode -eq 0) {
-        Write-Step "Deleted leftover service: $serviceName"
-    } else {
-        Write-Step "Service delete returned exit code $($deleteProcess.ExitCode); continuing"
-    }
-} else {
-    Write-Step "Already absent: service $serviceName"
+    Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
+    & "$env:SystemRoot\System32\sc.exe" delete $serviceName | Out-Null
+    Write-Step "Deleted leftover service: $serviceName"
 }
 
-Write-Step 'Stopping any bundled tray process'
-$trayProcesses = Get-Process -Name $trayProcessName -ErrorAction SilentlyContinue
-if ($trayProcesses) {
-    $trayProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    Write-Step "Stopped tray process: $trayProcessName"
-} else {
-    Write-Step "Already absent: process $trayProcessName"
-}
-
-Write-Step 'Removing bundled tray startup, shortcut, and protocol registration'
+Get-Process -Name $trayProcessName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Remove-RegistryValueIfExists -Path $trayRunKeyPath -Name 'eGuardTray' -Description 'tray startup entry'
 Remove-PathIfExists -Path $trayShortcutPath -Description 'eGuard ZTNA Start Menu shortcut'
 Remove-PathIfExists -Path $trayProtocolKeyPath -Description 'tray protocol registration'
