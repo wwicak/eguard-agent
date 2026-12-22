@@ -127,6 +127,12 @@ impl AgentRuntime {
         for (app, target) in self.ztna_sessions.take_due_targets(now, interval) {
             if let Err(err) = self.activate_ztna_app(&app, target).await {
                 warn!(app_id = %app, error = %err, "ztna tunnel request failed");
+                // Only a re-enrollment fixes this; asking again every interval
+                // would hammer the server. Opening the app again retries.
+                if agent_api::is_agent_auth_error(&err) {
+                    self.ztna_sessions.forget_target(&app);
+                    self.ztna_last_outcome = Some(err.to_string());
+                }
             }
         }
         Ok(())

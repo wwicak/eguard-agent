@@ -20,6 +20,7 @@ compliance = { path = "../compliance" }
 baseline = { path = "../baseline" }
 nac = { path = "../nac" }
 self-protect = { path = "../self-protect" }
+agent-api = { path = "../agent-api" }
 ztna = { path = "../ztna" }
 pam = { path = "../pam" }
 toml.workspace = true
@@ -47,5 +48,6 @@ platform-macos = { path = "../platform-macos" }
 libc.workspace = true
 
 [dev-dependencies]
+agent-api = { path = "../agent-api", features = ["test-support"] }
 response = { path = "../response", features = ["test-quarantine-dir"] }
 tempfile = "3"

@@ -72,7 +72,7 @@ pub struct EnrollmentEnvelope {
     pub tenant_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EnrollmentResultEnvelope {
     pub agent_id: String,
     #[serde(default)]
@@ -81,6 +81,21 @@ pub struct EnrollmentResultEnvelope {
     pub ca_certificate: Vec<u8>,
     #[serde(default)]
     pub initial_policy: String,
+    /// Empty when the server issued no token for this request.
+    #[serde(default)]
+    pub agent_api_token: String,
+}
+
+impl std::fmt::Debug for EnrollmentResultEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollmentResultEnvelope")
+            .field("agent_id", &self.agent_id)
+            .field("signed_certificate_len", &self.signed_certificate.len())
+            .field("ca_certificate_len", &self.ca_certificate.len())
+            .field("initial_policy", &self.initial_policy)
+            .field("agent_api_token_issued", &!self.agent_api_token.is_empty())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

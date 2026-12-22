@@ -10,6 +10,7 @@ use std::{os::windows::process::CommandExt, process::Stdio};
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+use agent_api::{agent_api_base_url, is_agent_auth_error, CredentialStore};
 use anyhow::{anyhow, Context, Result};
 use pam::{
     launch_ssh_request, ApprovalStatusEnvelope, BastionSessionRecord, BastionSessionRequest,
@@ -183,7 +184,23 @@ pub fn reconcile_pending_launch_requests() -> Result<()> {
         None => return Ok(()),
     };
     let client = PamHttpClient::new(base_url)?;
-    let envelope = block_on_any(client.list_checkouts())?;
+    let envelope = match block_on_any(client.list_checkouts()) {
+        Ok(envelope) => envelope,
+        Err(err) => {
+            // Only a re-enrollment helps, so stop polling these requests.
+            if is_agent_auth_error(&err) {
+                for entry in &waiting {
+                    record_launch_failure(
+                        &entry.app_id,
+                        &entry.target,
+                        entry.launcher.as_deref(),
+                        &err,
+                    );
+                }
+            }
+            return Err(err);
+        }
+    };
     let bookmarks = BookmarkState::load_default()?;
     for entry in waiting {
         let checkout_status = if let Some(challenge_id) = entry
@@ -423,6 +440,9 @@ fn cleanup_all_pam_launches_with_reason(reason: Option<&str>) -> Result<()> {
 }
 
 fn launch_with_session_fallback(app_id: &str, request: &LaunchRequest) -> Result<()> {
+    // Without an API token no tunnel or checkout can be granted; fail now
+    // instead of waiting for a tunnel that never comes up.
+    enrolled_agent_id()?;
     // Bastion apps connect to the server broker; there is no local tunnel to wait for.
     if prefers_bastion_launcher(request) {
         return launch_launch_request(request);
@@ -708,8 +728,7 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
     ));
     let base_url = resolve_server_base_url()
         .ok_or_else(|| anyhow!("resolve server base url for bastion session"))?;
-    let agent_id =
-        resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for bastion session"))?;
+    let agent_id = enrolled_agent_id()?;
     let client = PamHttpClient::new(base_url)?;
     let envelope = block_on_any(client.create_bastion_session(&BastionSessionRequest {
         agent_id,
@@ -968,8 +987,7 @@ fn launch_browser_terminal(request: &LaunchRequest) -> Result<()> {
         .ok_or_else(|| anyhow!("browser terminal requires credential_id"))?;
     let base_url = resolve_server_base_url()
         .ok_or_else(|| anyhow!("resolve server base url for browser terminal"))?;
-    let agent_id =
-        resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for browser terminal"))?;
+    let agent_id = enrolled_agent_id()?;
     let client = PamHttpClient::new(base_url)?;
     let envelope = block_on_any(client.create_browser_terminal_session(
         &BrowserTerminalSessionRequest {
@@ -1002,8 +1020,7 @@ fn maybe_checkout_password(request: &LaunchRequest) -> Result<Option<CheckedOutP
     };
     let base_url = resolve_server_base_url()
         .ok_or_else(|| anyhow!("resolve server base url for PAM checkout"))?;
-    let agent_id =
-        resolve_agent_id().ok_or_else(|| anyhow!("resolve agent id for PAM checkout"))?;
+    let agent_id = enrolled_agent_id()?;
     let client = PamHttpClient::new(base_url.clone())?;
     let user_id = request.user.clone();
     let req = CheckoutRequest {
@@ -1110,42 +1127,26 @@ fn resolve_server_base_url() -> Option<String> {
     if let Ok(value) = std::env::var("EGUARD_SERVER_ADDR") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            return Some(normalize_server_base_url(trimmed));
+            return Some(agent_api_base_url(trimmed));
         }
     }
     if let Some(value) =
         read_key_value_config_line(r"C:\ProgramData\eGuard\bootstrap.conf", "address")
     {
-        return Some(normalize_server_base_url(&value));
+        return Some(agent_api_base_url(&value));
     }
     if let Some(value) = read_agent_conf_string("controller_base_url") {
-        return Some(normalize_server_base_url(&value));
+        return Some(agent_api_base_url(&value));
     }
     if let Some(value) = read_agent_conf_string("server_addr") {
-        return Some(normalize_server_base_url(&value));
+        return Some(agent_api_base_url(&value));
     }
     None
 }
 
-fn normalize_server_base_url(value: &str) -> String {
-    let trimmed = value.trim().trim_matches('[').trim_matches(']');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.replace(":50053", ":50054");
-    }
-    if trimmed.ends_with(":50053") {
-        return format!("https://{}", trimmed.replace(":50053", ":50054"));
-    }
-    if trimmed.contains(':') {
-        return format!("https://{}", trimmed);
-    }
-    format!("https://{}:50054", trimmed)
-}
-
-fn resolve_agent_id() -> Option<String> {
-    std::env::var("EGUARD_AGENT_ID")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| read_agent_conf_string("id"))
+/// The enrolled id, which is the one the API token was issued for.
+fn enrolled_agent_id() -> Result<String> {
+    Ok(CredentialStore::shared().load()?.agent_id)
 }
 
 fn read_key_value_config_line(path: &str, key: &str) -> Option<String> {
@@ -1765,7 +1766,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use pam::{BastionProfileRecord, BastionSessionEnvelope, BastionSessionRecord};
@@ -1780,7 +1780,6 @@ mod tests {
     };
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     #[test]
     fn preferences_and_connect_with_choose_expected_ssh_client() {
@@ -1899,7 +1898,7 @@ mod tests {
 
     #[test]
     fn prefers_local_url_when_present() {
-        let _guard = env_lock().lock().expect("lock env");
+        let _guard = crate::test_env::lock();
         let dir = unique_test_dir();
         unsafe {
             std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
@@ -1932,7 +1931,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_original_url_for_active_direct_route_session() {
-        let _guard = env_lock().lock().expect("lock env");
+        let _guard = crate::test_env::lock();
         let dir = unique_test_dir();
         unsafe {
             std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
@@ -1964,7 +1963,7 @@ mod tests {
 
     #[test]
     fn resolves_local_forward_target_for_ssh_like_launches() {
-        let _guard = env_lock().lock().expect("lock env");
+        let _guard = crate::test_env::lock();
         let dir = unique_test_dir();
         unsafe {
             std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
@@ -2308,7 +2307,7 @@ mod tests {
 
     #[test]
     fn rdp_guac_browser_launch_opens_url_and_records_session_without_token() {
-        let _guard = env_lock().lock().expect("lock env");
+        let _guard = crate::test_env::lock();
         let dir = unique_test_dir();
         unsafe {
             std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
@@ -2350,7 +2349,7 @@ mod tests {
 
     #[test]
     fn rdp_guac_browser_launch_rejects_bad_url_without_opening_or_recording() {
-        let _guard = env_lock().lock().expect("lock env");
+        let _guard = crate::test_env::lock();
         let dir = unique_test_dir();
         unsafe {
             std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
@@ -2395,8 +2394,84 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn env_lock() -> &'static Mutex<()> {
-        ENV_LOCK.get_or_init(|| Mutex::new(()))
+    fn with_tray_dir(test: impl FnOnce(&std::path::Path)) {
+        let _guard = crate::test_env::lock();
+        let dir = std::env::temp_dir().join(format!(
+            "eguard-tray-agent-api-{}-{}",
+            std::process::id(),
+            TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &dir);
+        test(&dir);
+        std::env::remove_var("EGUARD_TRAY_DATA_DIR");
+        std::env::remove_var("EGUARD_SERVER_ADDR");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_base_url_targets_the_agent_listener() {
+        with_tray_dir(|_| {
+            for (configured, expected) in [
+                ("http://10.0.0.5:50054", "http://10.0.0.5:50053"),
+                ("https://edr.example:50054", "https://edr.example:50053"),
+                ("10.0.0.5:50052", "http://10.0.0.5:50053"),
+                ("10.0.0.5", "http://10.0.0.5:50053"),
+            ] {
+                std::env::set_var("EGUARD_SERVER_ADDR", configured);
+                assert_eq!(super::resolve_server_base_url().as_deref(), Some(expected));
+            }
+        });
+    }
+
+    #[test]
+    fn launch_without_token_asks_for_a_new_installer_and_calls_nothing() {
+        with_tray_dir(|_| {
+            let server = agent_api::test_support::MockServer::start(200, "{}");
+            std::env::set_var("EGUARD_SERVER_ADDR", server.url());
+            for uri in [
+                "eguard-ztna://launch?app_id=a&app_type=ssh&target=10.0.0.9",
+                "eguard-ztna://launch?app_id=a&app_type=ssh&target=10.0.0.9&credential_id=4",
+            ] {
+                let request = crate::protocol::LaunchRequest::parse(uri).expect("parse");
+                let err = super::launch_launch_request_with_session_fallback(&request)
+                    .expect_err("launch must fail");
+                assert!(agent_api::is_agent_auth_error(&err), "{err:#}");
+                assert!(err.to_string().contains("admin portal"));
+            }
+            assert!(server.requests().is_empty());
+        });
+    }
+
+    #[test]
+    fn rejected_token_fails_waiting_requests_instead_of_polling_forever() {
+        with_tray_dir(|dir| {
+            agent_api::test_support::store_with(dir, "agent-1", "revoked");
+            let server = agent_api::test_support::MockServer::start(
+                401,
+                r#"{"error":"agent_authentication_required"}"#,
+            );
+            std::env::set_var("EGUARD_SERVER_ADDR", server.url());
+            super::upsert_launch_request_entry(
+                crate::state::LaunchRequestEntry::waiting_for_approval(
+                    "app-1",
+                    Some(7),
+                    None,
+                    "10.0.0.9",
+                    None,
+                    None,
+                ),
+            )
+            .expect("store waiting request");
+
+            let err = super::reconcile_pending_launch_requests().expect_err("must fail");
+            assert!(agent_api::is_agent_auth_error(&err), "{err:#}");
+            super::reconcile_pending_launch_requests().expect("nothing left to poll");
+
+            assert_eq!(server.requests().len(), 1);
+            let state = crate::state::LaunchRequestState::load_default().expect("state");
+            assert!(state.entries[0].status.eq_ignore_ascii_case("launch_failed"));
+        });
     }
 
     fn unique_test_dir() -> PathBuf {

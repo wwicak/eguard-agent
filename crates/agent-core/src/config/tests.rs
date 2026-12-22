@@ -27,6 +27,7 @@ fn clear_env() {
         "EGUARD_TRANSPORT_MODE",
         "EGUARD_TRANSPORT",
         "EGUARD_ENROLLMENT_TOKEN",
+        "EGUARD_ZTNA_CONTROLLER_BASE_URL",
         "EGUARD_TENANT_ID",
         "EGUARD_AUTONOMOUS_RESPONSE",
         "EGUARD_RESPONSE_DRY_RUN",
@@ -918,4 +919,36 @@ fn expected_data_paths_match_documented_layout() {
     assert!(expected.contains(&"/var/lib/eguard-agent/rules/ioc/"));
     assert!(expected.contains(&"/var/lib/eguard-agent/quarantine/"));
     assert!(expected.contains(&"/var/lib/eguard-agent/rules-staging/"));
+}
+
+#[test]
+fn ztna_controller_url_always_targets_the_agent_listener() {
+    let _guard = env_lock().lock().expect("env lock");
+    clear_env();
+    assert_eq!(
+        AgentConfig::default().ztna_controller_base_url,
+        "http://127.0.0.1:50053"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("agent.conf");
+    std::fs::write(
+        &path,
+        "[ztna]\ncontroller_base_url = \"http://10.0.0.5:50054\"\n",
+    )
+    .expect("write config");
+    std::env::set_var("EGUARD_AGENT_CONFIG", &path);
+    let from_file = AgentConfig::load().expect("load file config");
+    assert_eq!(from_file.ztna_controller_base_url, "http://10.0.0.5:50053");
+
+    std::env::set_var(
+        "EGUARD_ZTNA_CONTROLLER_BASE_URL",
+        "https://edr.example:50054/",
+    );
+    let from_env = AgentConfig::load().expect("load env config");
+    assert_eq!(
+        from_env.ztna_controller_base_url,
+        "https://edr.example:50053"
+    );
+    clear_env();
 }

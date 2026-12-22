@@ -6,6 +6,7 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+agent-api = { path = "../agent-api" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -17,6 +18,9 @@ dirs.workspace = true
 url.workspace = true
 ztna = { path = "../ztna" }
 pam = { path = "../pam" }
+
+[dev-dependencies]
+agent-api = { path = "../agent-api", features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tao.workspace = true

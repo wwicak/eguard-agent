@@ -132,6 +132,9 @@ message EnrollResponse {
   bytes ca_certificate = 3;
   string initial_policy = 4;
   string initial_rules = 5;
+  // Per-agent API token for /api/v1/agent/ztna. Only set when this request
+  // consumed a valid enrollment token.
+  string agent_api_token = 6;
 
   // Legacy compatibility field.
   string status = 20;

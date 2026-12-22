@@ -414,7 +414,7 @@ impl AgentConfig {
             self.ztna_enabled = v;
         }
         if let Some(v) = non_empty(ztna.controller_base_url) {
-            self.ztna_controller_base_url = v;
+            self.ztna_controller_base_url = agent_api::agent_api_base_url(&v);
         }
         if let Some(v) = non_empty(ztna.app_id) {
             self.ztna_app_id = Some(v);

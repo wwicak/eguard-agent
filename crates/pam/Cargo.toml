@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+agent-api = { path = "../agent-api" }
 anyhow.workspace = true
 url.workspace = true
 reqwest.workspace = true
@@ -13,3 +14,8 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true
+
+[dev-dependencies]
+agent-api = { path = "../agent-api", features = ["test-support"] }
+tempfile = "3"
+tokio.workspace = true

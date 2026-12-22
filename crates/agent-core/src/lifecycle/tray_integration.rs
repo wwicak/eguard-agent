@@ -476,7 +476,7 @@ impl AgentRuntime {
     }
 
     /// End tray-recorded browser bastion sessions matching `matches` on the
-    /// controller (`DELETE /api/v1/ztna/bastion-sessions/<id>`). The local
+    /// controller (`DELETE /api/v1/agent/ztna/bastion-sessions/<id>`). The local
     /// record is dropped even when the DELETE fails: the controller reaps
     /// expired sessions itself and a dead row must not pin the tray UI.
     /// Returns how many records matched.
@@ -651,10 +651,8 @@ impl AgentRuntime {
         let sessions = client.list_sessions().await.ok()?;
         let active = sessions
             .into_iter()
-            .filter(|session| {
-                session.agent_id.trim() == self.config.agent_id.trim()
-                    && session.status.trim().eq_ignore_ascii_case("active")
-            })
+            // The endpoint only returns sessions of the authenticated agent.
+            .filter(|session| session.status.trim().eq_ignore_ascii_case("active"))
             .map(|session| SessionEntry {
                 session_id: session.session_id,
                 app_id: session.app_id.clone(),
@@ -839,7 +837,8 @@ fn tray_data_root() -> Result<PathBuf> {
 /// (self-protect ACLs). The tray runs in the interactive user's session with a
 /// non-elevated token, so it would fail with "create tray data dir" and never
 /// launch. Grant BUILTIN\Users modify on the `tray` subfolder only (SID form so
-/// it is locale independent). Runs once per process; failures are logged, not fatal.
+/// it is locale independent). No `/T`: files inherit the grant, while `/T` would
+/// also make the protected agent API credentials file writable by users. Runs once per process; failures are logged, not fatal.
 #[cfg(target_os = "windows")]
 fn grant_tray_dir_to_users(path: &std::path::Path) {
     use std::sync::OnceLock;
@@ -847,7 +846,7 @@ fn grant_tray_dir_to_users(path: &std::path::Path) {
     DONE.get_or_init(|| {
         let output = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
             .arg(path)
-            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/T", "/C", "/Q"])
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/C", "/Q"])
             .output();
         match output {
             Ok(out) if out.status.success() => {
@@ -1250,6 +1249,79 @@ mod tests {
             .await;
         assert!(runtime.ztna_sessions.session("rdp-prod").is_some());
         assert_eq!(runtime.ztna_controller_reconcile_at, Some(1_700_000_100));
+    }
+
+    fn ztna_runtime(server: &agent_api::test_support::MockServer) -> AgentRuntime {
+        let mut cfg = AgentConfig::default();
+        cfg.agent_id = "agent-stale".to_string();
+        cfg.ztna_enabled = true;
+        cfg.ztna_agent_wg_public_key = Some("wg-key".to_string());
+        cfg.ztna_controller_base_url = server.url().to_string();
+        AgentRuntime::new(cfg).expect("runtime")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_token_drops_pending_app_without_calling_the_server() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", dir.path());
+        let server = agent_api::test_support::MockServer::start(200, "{}");
+        let mut runtime = ztna_runtime(&server);
+        runtime.request_ztna_app("rdp-prod", None, None);
+
+        runtime
+            .ensure_ztna_tunnel_if_due(1_700_000_000)
+            .await
+            .expect("tick must survive");
+
+        assert!(server.requests().is_empty());
+        assert!(runtime.ztna_sessions.target("rdp-prod").is_none());
+        assert!(runtime
+            .ztna_last_outcome
+            .as_deref()
+            .is_some_and(|text| text.contains("admin portal")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_token_is_not_retried_every_interval() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", dir.path());
+        agent_api::test_support::store_with(dir.path(), "agent-1", "revoked");
+        let server = agent_api::test_support::MockServer::start(
+            401,
+            r#"{"error":"agent_authentication_required"}"#,
+        );
+        let mut runtime = ztna_runtime(&server);
+        runtime.request_ztna_app("rdp-prod", None, None);
+
+        for tick in 0..5 {
+            runtime
+                .ensure_ztna_tunnel_if_due(1_700_000_000 + tick * 60)
+                .await
+                .expect("tick must survive");
+        }
+
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn own_sessions_are_kept_when_the_configured_agent_id_is_stale() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", dir.path());
+        agent_api::test_support::store_with(dir.path(), "agent-1", "token-1");
+        let server = agent_api::test_support::MockServer::start(
+            200,
+            r#"{"sessions":[{"session_id":"s-1","agent_id":"agent-1","app_id":"rdp-prod","status":"active"}]}"#,
+        );
+        let runtime = ztna_runtime(&server);
+
+        let sessions = runtime
+            .active_ztna_sessions_from_controller(1_700_000_000)
+            .await
+            .expect("controller sessions");
+        assert_eq!(sessions.len(), 1);
     }
 
     #[tokio::test]
@@ -1719,6 +1791,7 @@ mod tests {
         let tray_dir = std::env::temp_dir().join("eguard-agent-tray-guac-disconnect");
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+        agent_api::test_support::store_with(&tray_dir, "agent-1", "token-1");
         let (base_url, seen) = start_recording_http_server().await;
 
         let mut cfg = AgentConfig::default();
@@ -1739,7 +1812,7 @@ mod tests {
 
         assert_eq!(
             delete_requests(&seen),
-            vec!["DELETE /api/v1/ztna/bastion-sessions/s-guac HTTP/1.1".to_string()]
+            vec!["DELETE /api/v1/agent/ztna/bastion-sessions/s-guac HTTP/1.1".to_string()]
         );
         assert!(
             !seen.lock().unwrap().iter().any(|l| l.contains("/tunnel/release")),
@@ -1764,6 +1837,7 @@ mod tests {
         let tray_dir = std::env::temp_dir().join("eguard-agent-tray-guac-close-app");
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
+        agent_api::test_support::store_with(&tray_dir, "agent-1", "token-1");
         let (base_url, seen) = start_recording_http_server().await;
 
         let mut cfg = AgentConfig::default();
@@ -1784,7 +1858,7 @@ mod tests {
             .expect("close app");
         assert_eq!(
             delete_requests(&seen),
-            vec!["DELETE /api/v1/ztna/bastion-sessions/s-a HTTP/1.1".to_string()]
+            vec!["DELETE /api/v1/agent/ztna/bastion-sessions/s-a HTTP/1.1".to_string()]
         );
         assert_eq!(
             remaining_bastion_launches(),
@@ -1800,9 +1874,9 @@ mod tests {
         assert_eq!(
             deletes,
             vec![
-                "DELETE /api/v1/ztna/bastion-sessions/s-a HTTP/1.1".to_string(),
-                "DELETE /api/v1/ztna/bastion-sessions/s-b HTTP/1.1".to_string(),
-                "DELETE /api/v1/ztna/bastion-sessions/s-c HTTP/1.1".to_string(),
+                "DELETE /api/v1/agent/ztna/bastion-sessions/s-a HTTP/1.1".to_string(),
+                "DELETE /api/v1/agent/ztna/bastion-sessions/s-b HTTP/1.1".to_string(),
+                "DELETE /api/v1/agent/ztna/bastion-sessions/s-c HTTP/1.1".to_string(),
             ]
         );
         assert!(remaining_bastion_launches().is_empty());

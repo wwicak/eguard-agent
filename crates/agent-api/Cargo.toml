@@ -1,0 +1,24 @@
+[package]
+name = "agent-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Local mock HTTP server shared by the client crates' tests.
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile = "3"

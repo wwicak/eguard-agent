@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
+use agent_api::{AgentCredentials, CredentialStore};
 use grpc_client::EnrollmentEnvelope;
 
 use crate::config::{preferred_hostname_env, AgentConfig};
@@ -48,6 +49,7 @@ impl AgentRuntime {
                     tracing::info!(agent_id = %result.agent_id, "enrollment succeeded, updating agent_id");
                     self.config.agent_id = result.agent_id;
                 }
+                self.store_agent_api_token(result.agent_api_token);
                 self.enrolled = true;
                 self.enrollment_backoff_secs = 5;
                 self.consume_bootstrap_config();
@@ -73,6 +75,30 @@ impl AgentRuntime {
                     self.enrollment_backoff_secs = (self.enrollment_backoff_secs * 2).min(300);
                 }
             }
+        }
+    }
+
+    /// Share a newly issued token with the tray. No token in the response means
+    /// the server left the current one valid, so the stored one is kept.
+    fn store_agent_api_token(&mut self, token: String) {
+        if token.trim().is_empty() {
+            return;
+        }
+        let credentials = AgentCredentials {
+            agent_id: self.config.agent_id.clone(),
+            token,
+        };
+        match CredentialStore::shared().save(&credentials) {
+            Ok(()) => {
+                tracing::info!("stored agent API credentials");
+                // A request made before enrollment was dropped for lack of a token.
+                self.seed_configured_ztna_app();
+            }
+            // Monitoring does not depend on it; ZTNA launches tell the user to reinstall.
+            Err(err) => tracing::error!(
+                error = %format!("{err:#}"),
+                "failed storing agent API credentials; ZTNA access is unavailable"
+            ),
         }
     }
 
@@ -638,6 +664,9 @@ fn write_private_config_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::{persist_runtime_config_snapshot, resolve_enrollment_hostname};
     use crate::config::AgentConfig;
+    use crate::lifecycle::AgentRuntime;
+    use agent_api::test_support::{store_with, MockServer};
+    use agent_api::CredentialStore;
 
     fn env_lock() -> &'static std::sync::Mutex<()> {
         crate::test_support::env_lock()
@@ -764,5 +793,91 @@ mod tests {
 
         clear_env();
         let _ = std::fs::remove_file(path);
+    }
+
+    fn enrolling_runtime(server: &MockServer) -> AgentRuntime {
+        AgentRuntime::new(AgentConfig {
+            agent_id: "agent-local".to_string(),
+            server_addr: server.url().trim_start_matches("http://").to_string(),
+            transport_mode: "http".to_string(),
+            enrollment_token: Some("tok-enroll".to_string()),
+            ztna_enabled: true,
+            offline_buffer_backend: "memory".to_string(),
+            ..AgentConfig::default()
+        })
+        .expect("runtime")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn enrollment_stores_issued_token_under_the_server_agent_id() {
+        let _guard = env_lock().lock().expect("env lock");
+        clear_env();
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", dir.path());
+        store_with(dir.path(), "agent-old", "token-old");
+        let server = MockServer::start(
+            201,
+            r#"{"status":"ok","agent_id":"agent-srv","agent_api_token":"token-new"}"#,
+        );
+
+        let mut runtime = enrolling_runtime(&server);
+        runtime.config.ztna_app_id = Some("app-configured".to_string());
+        runtime.ensure_enrolled().await;
+
+        assert!(runtime.enrolled);
+        assert_eq!(runtime.config.agent_id, "agent-srv");
+        let saved = CredentialStore::shared().load().expect("credentials");
+        assert_eq!(saved.agent_id, "agent-srv");
+        assert_eq!(saved.token, "token-new");
+        assert!(runtime.ztna_sessions.target("app-configured").is_some());
+        std::env::remove_var("EGUARD_TRAY_DATA_DIR");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn enrollment_without_token_keeps_existing_credentials() {
+        let _guard = env_lock().lock().expect("env lock");
+        clear_env();
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", dir.path());
+        store_with(dir.path(), "agent-old", "token-old");
+        let server = MockServer::start(201, r#"{"status":"ok","agent_id":"agent-srv"}"#);
+
+        let mut runtime = enrolling_runtime(&server);
+        runtime.ensure_enrolled().await;
+
+        assert!(runtime.enrolled);
+        let kept = CredentialStore::shared().load().expect("credentials");
+        assert_eq!(kept.agent_id, "agent-old");
+        assert_eq!(kept.token, "token-old");
+        std::env::remove_var("EGUARD_TRAY_DATA_DIR");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn failing_to_store_the_token_does_not_block_enrollment() {
+        let _guard = env_lock().lock().expect("env lock");
+        clear_env();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, "").expect("write blocker");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", &blocker);
+        std::env::set_var("EGUARD_AGENT_CONFIG", dir.path().join("agent.conf"));
+        let bootstrap = dir.path().join("bootstrap.conf");
+        std::fs::write(&bootstrap, "[server]\n").expect("write bootstrap");
+        let server = MockServer::start(
+            201,
+            r#"{"status":"ok","agent_id":"agent-srv","agent_api_token":"token-new"}"#,
+        );
+
+        let mut runtime = enrolling_runtime(&server);
+        runtime.config.bootstrap_config_path = Some(bootstrap.clone());
+        runtime.ensure_enrolled().await;
+
+        assert!(runtime.enrolled, "monitoring must keep running");
+        assert!(!bootstrap.exists());
+        std::env::remove_var("EGUARD_TRAY_DATA_DIR");
+        clear_env();
     }
 }

@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/acceptance",
+  "crates/agent-api",
   "crates/agent-core",
   "crates/eguard-tray",
   "crates/grpc-client",
