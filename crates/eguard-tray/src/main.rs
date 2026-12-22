@@ -293,6 +293,16 @@ fn ensure_start_menu_shortcut() -> Result<()> {
         .map(PathBuf::from)
         .map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs"))
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs"));
+    // MSI installs own an all-users shortcut that uninstall removes. Drop the
+    // per-user copy older trays created (it outlived uninstall) and stop here.
+    let all_users = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join(r"Microsoft\Windows\Start Menu\Programs\Eguard ZTNA.lnk");
+    if all_users.exists() {
+        let _ = std::fs::remove_file(programs_dir.join("Eguard ZTNA.lnk"));
+        return Ok(());
+    }
     if programs_dir.join("Eguard ZTNA.lnk").exists() {
         return Ok(());
     }

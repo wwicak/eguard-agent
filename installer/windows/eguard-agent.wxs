@@ -63,17 +63,37 @@
         Return="check"
         HideTarget="yes" />
 
+    <!--
+      Older trays created a per-user Start Menu shortcut (%APPDATA%\...\Programs\
+      Eguard ZTNA.lnk) that the MSI does not own, so it survived uninstall. Remove
+      it from every profile on full removal. Runs after the token check, as
+      LocalSystem; failures are ignored (a leftover shortcut must not block removal).
+    -->
+    <CustomAction
+        Id="CaRemoveUserShortcuts"
+        Directory="INSTALLFOLDER"
+        ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Get-ChildItem -Path 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath (Join-Path $_.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Eguard ZTNA.lnk') -Force -ErrorAction SilentlyContinue }&quot;"
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
     <InstallExecuteSequence>
       <!-- Full removal only; a MajorUpgrade removing the old product is not gated. -->
       <Custom
           Action="CaAuthorizeUninstall"
           After="InstallInitialize"
           Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom
+          Action="CaRemoveUserShortcuts"
+          Before="RemoveFiles"
+          Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="eGuard" />
     </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
 
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="EGUARDDATA" Name="eGuard">
@@ -116,6 +136,12 @@
     <ComponentGroup Id="TrayComponents" Directory="INSTALLFOLDER">
       <Component Id="CmpTrayExe" Guid="*">
         <File Id="FilTrayExe" Source="$(var.TrayExePath)" KeyPath="yes" />
+      </Component>
+      <!-- All-users Start Menu shortcut owned by the MSI, so uninstall removes it. -->
+      <Component Id="CmpTrayShortcut" Directory="ProgramMenuFolder" Guid="5E2B7C41-9A3D-4F60-8B1E-2C7D4A9F6E13">
+        <Shortcut Id="ShortcutTray" Name="Eguard ZTNA" Description="Eguard ZTNA"
+                  Target="[#FilTrayExe]" Arguments="tray" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\eGuard\Installer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
   </Fragment>

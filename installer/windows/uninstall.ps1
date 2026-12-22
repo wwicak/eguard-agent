@@ -138,6 +138,9 @@ if ($null -ne $service) {
 Get-Process -Name $trayProcessName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Remove-RegistryValueIfExists -Path $trayRunKeyPath -Name 'eGuardTray' -Description 'tray startup entry'
 Remove-PathIfExists -Path $trayShortcutPath -Description 'eGuard ZTNA Start Menu shortcut'
+Get-ChildItem -Path 'C:\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-PathIfExists -Path (Join-Path $_.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Eguard ZTNA.lnk') -Description "eGuard ZTNA shortcut ($($_.Name))"
+}
 Remove-PathIfExists -Path $trayProtocolKeyPath -Description 'tray protocol registration'
 
 if (-not $KeepProgramFiles.IsPresent) {
