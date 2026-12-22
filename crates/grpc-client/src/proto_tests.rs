@@ -125,6 +125,7 @@ fn enrollment_contract_includes_capabilities_and_cert_material() {
             "bytes ca_certificate",
             "string initial_policy",
             "string initial_rules",
+            "string agent_api_token = 6",
             "bool require_mtls_after_enroll",
         ],
     );

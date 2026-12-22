@@ -9,12 +9,21 @@ use tracing::warn;
 
 use crate::types::{
     BaselineProfileEnvelope, CampaignAlertResponse, CommandEnvelope, ComplianceEnvelope,
-    EnrollmentEnvelope, EventEnvelope, FleetBaselineEnvelope, HeartbeatRuntimeEnvelope,
+    EnrollmentEnvelope, EnrollmentResultEnvelope, EventEnvelope, FleetBaselineEnvelope, HeartbeatRuntimeEnvelope,
     InventoryEnvelope, IocSignalBatch, PolicyEnvelope, ResponseEnvelope, ServerState,
     ThreatIntelVersionEnvelope,
 };
 
 use super::Client;
+
+/// The certificate fields use other encodings over HTTP and are not consumed.
+#[derive(Deserialize)]
+struct HttpEnrollResponse {
+    #[serde(default)]
+    agent_id: String,
+    #[serde(default)]
+    agent_api_token: String,
+}
 
 const PATH_ENROLL: &str = "/api/v1/endpoint/enroll";
 const PATH_TELEMETRY: &str = "/api/v1/endpoint/telemetry";
@@ -95,9 +104,34 @@ impl Client {
         .await
     }
 
-    pub(super) async fn enroll_http(&self, enrollment: &EnrollmentEnvelope) -> Result<()> {
-        self.post_json_with_retry("enroll_http", PATH_ENROLL, enrollment, "enrollment")
-            .await
+    /// `None` when the server accepted the enrollment without a usable JSON
+    /// body: the enrollment itself still counts.
+    pub(super) async fn enroll_http(
+        &self,
+        enrollment: &EnrollmentEnvelope,
+    ) -> Result<Option<EnrollmentResultEnvelope>> {
+        let url = self.url_for(PATH_ENROLL);
+        let url = url.as_str();
+        self.with_retry("enroll_http", || async move {
+            let response = self
+                .post_json_response(url, enrollment, "enrollment")
+                .await?;
+            match response.json::<HttpEnrollResponse>().await {
+                Ok(body) => Ok(Some(EnrollmentResultEnvelope {
+                    agent_id: body.agent_id,
+                    signed_certificate: Vec::new(),
+                    ca_certificate: Vec::new(),
+                    initial_policy: String::new(),
+                    agent_api_token: body.agent_api_token,
+                })),
+                Err(_) => {
+                    // The decode error may quote the body, which can hold the token.
+                    warn!("enrollment response has no usable JSON body");
+                    Ok(None)
+                }
+            }
+        })
+        .await
     }
 
     pub(super) async fn send_heartbeat_http(
@@ -417,6 +451,17 @@ impl Client {
         payload: &T,
         request_name: &str,
     ) -> Result<()> {
+        self.post_json_response(url, payload, request_name)
+            .await
+            .map(|_| ())
+    }
+
+    async fn post_json_response<T: Serialize + ?Sized>(
+        &self,
+        url: &str,
+        payload: &T,
+        request_name: &str,
+    ) -> Result<reqwest::Response> {
         self.http
             .post(url)
             .json(payload)
@@ -424,8 +469,7 @@ impl Client {
             .await
             .with_context(|| format!("failed sending {} to {}", request_name, url))?
             .error_for_status()
-            .with_context(|| format!("{} rejected by {}", request_name, url))?;
-        Ok(())
+            .with_context(|| format!("{} rejected by {}", request_name, url))
     }
 
     async fn get_json_with_retry<T: DeserializeOwned>(

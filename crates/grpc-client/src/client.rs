@@ -181,10 +181,7 @@ impl Client {
     ) -> Result<Option<EnrollmentResultEnvelope>> {
         self.ensure_online()?;
         match self.mode {
-            TransportMode::Http => {
-                self.enroll_http(enrollment).await?;
-                Ok(None)
-            }
+            TransportMode::Http => self.enroll_http(enrollment).await,
             TransportMode::Grpc => self.enroll_grpc(enrollment).await,
         }
     }

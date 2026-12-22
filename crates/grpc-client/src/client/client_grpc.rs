@@ -100,6 +100,7 @@ impl Client {
                 signed_certificate: response.signed_certificate,
                 ca_certificate: response.ca_certificate,
                 initial_policy: response.initial_policy,
+                agent_api_token: response.agent_api_token,
             }))
         })
         .await

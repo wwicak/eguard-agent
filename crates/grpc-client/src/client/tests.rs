@@ -1373,6 +1373,7 @@ impl pb::agent_control_service_server::AgentControlService for MockAgentControlS
             ca_certificate: b"ca-cert".to_vec(),
             initial_policy: "{}".to_string(),
             initial_rules: "{}".to_string(),
+            agent_api_token: "api-token-1".to_string(),
             status: "ok".to_string(),
             issued_profile: "default".to_string(),
         }))
@@ -1870,8 +1871,64 @@ async fn enroll_with_material_returns_certificate_payloads() {
     assert!(material.agent_id.starts_with("agent-created-"));
     assert_eq!(material.signed_certificate, b"signed-by-scep-ca".to_vec());
     assert_eq!(material.ca_certificate, b"ca-cert".to_vec());
+    assert_eq!(material.agent_api_token, "api-token-1");
+    assert!(!format!("{material:?}").contains("api-token-1"));
 
     server.shutdown().await;
+}
+
+async fn enroll_over_http(body: &'static str) -> Option<crate::EnrollmentResultEnvelope> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("mock server addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept enroll");
+        let mut buf = [0u8; 8192];
+        let _ = stream.read(&mut buf).await.expect("read enroll");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write enroll response");
+    });
+    let result = Client::with_mode(addr.to_string(), TransportMode::Http)
+        .enroll_with_material(&EnrollmentEnvelope {
+            agent_id: "agent-http".to_string(),
+            mac: "00:11:22:33:44:12".to_string(),
+            hostname: "host-http".to_string(),
+            enrollment_token: Some("tok".to_string()),
+            tenant_id: None,
+        })
+        .await
+        .expect("http enroll should succeed");
+    server.await.expect("mock server task");
+    result
+}
+
+#[tokio::test]
+async fn enroll_http_returns_issued_api_token() {
+    let material = enroll_over_http(
+        r#"{"status":"ok","agent_id":"agent-http-1","agent_api_token":"api-token-2","initial_policy":{"a":1}}"#,
+    )
+    .await
+    .expect("http enroll should return material");
+    assert_eq!(material.agent_id, "agent-http-1");
+    assert_eq!(material.agent_api_token, "api-token-2");
+}
+
+#[tokio::test]
+async fn enroll_http_without_token_or_json_body_still_succeeds() {
+    let material = enroll_over_http(r#"{"status":"ok","agent_id":"agent-http-1"}"#)
+        .await
+        .expect("json body yields material");
+    assert!(material.agent_api_token.is_empty());
+    assert!(enroll_over_http("accepted").await.is_none());
 }
 
 #[tokio::test]
