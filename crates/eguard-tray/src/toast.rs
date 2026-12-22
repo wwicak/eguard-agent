@@ -37,6 +37,8 @@ pub fn launch_outcome_toast(app_name: &str, outcome: Result<(), &str>) -> Toast 
     let (level, title) =
         if lower.contains("pending approval") || lower.contains("waiting for approval") {
             (ToastLevel::Info, "Pending approval")
+        } else if lower.contains("reinstall eguard") {
+            (ToastLevel::Error, "Reinstall required")
         } else if lower.contains("denied")
             || lower.contains("forbidden")
             || lower.contains("not allowed")
@@ -80,16 +82,34 @@ pub fn notify_toast(toast: Toast) {
     }
 }
 
+/// Like [`notify_toast`], but returns only after the toast was shown. For
+/// short-lived processes that would otherwise exit before it appears.
+pub fn notify_toast_and_wait(toast: Toast) {
+    if toasts_enabled() {
+        show_and_wait(&toast);
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn show(toast: Toast) {
+    show_and_wait(&toast);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_and_wait(toast: &Toast) {
     tracing::info!(title = %toast.title, body = %toast.body, "toast (no-op on this platform)");
+}
+
+#[cfg(target_os = "windows")]
+fn show_and_wait(toast: &Toast) {
+    unsafe { show_balloon(toast) }
 }
 
 #[cfg(target_os = "windows")]
 fn show(toast: Toast) {
     let spawned = std::thread::Builder::new()
         .name("eguard-toast".into())
-        .spawn(move || unsafe { show_balloon(&toast) });
+        .spawn(move || show_and_wait(&toast));
     if let Err(err) = spawned {
         tracing::warn!(error = %err, "spawn toast thread failed");
     }
@@ -179,6 +199,12 @@ mod tests {
         let t = launch_outcome_toast("Lab", Err("policy denied: outside business hours"));
         assert_eq!(t.title, "Access denied");
         assert!(t.body.contains("outside business hours"));
+        let t = launch_outcome_toast(
+            "Lab",
+            Err(&agent_api::AgentAuthError::Missing.to_string()),
+        );
+        assert_eq!(t.title, "Reinstall required");
+        assert!(t.body.contains("new installer from the admin portal"));
         let t = launch_outcome_toast("Lab", Err("gateway handshake timed out"));
         assert_eq!(
             (t.title.as_str(), t.level),

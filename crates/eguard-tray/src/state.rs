@@ -713,6 +713,7 @@ mod tests {
 
     #[test]
     fn dlp_state_loads_agent_status() {
+        let _guard = crate::test_env::lock();
         let tray_dir = std::env::temp_dir().join("eguard-tray-dlp-state-test");
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);
@@ -743,6 +744,7 @@ mod tests {
 
     #[test]
     fn bookmark_state_defaults_when_missing() {
+        let _guard = crate::test_env::lock();
         std::env::set_var(
             "EGUARD_TRAY_DATA_DIR",
             std::env::temp_dir().join("eguard-tray-state-test-1"),
@@ -760,6 +762,7 @@ mod tests {
 
     #[test]
     fn wait_for_bookmark_cache_update_observes_rewrite() {
+        let _guard = crate::test_env::lock();
         let tray_dir = std::env::temp_dir().join("eguard-tray-state-test-refresh");
         let _ = fs::remove_dir_all(&tray_dir);
         std::env::set_var("EGUARD_TRAY_DATA_DIR", &tray_dir);

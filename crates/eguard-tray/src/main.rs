@@ -187,6 +187,13 @@ async fn real_main() -> Result<()> {
                     request.launcher.as_deref(),
                     err,
                 );
+                // Started from the browser: there is no other window to show this.
+                if agent_api::is_agent_auth_error(err) {
+                    toast::notify_toast_and_wait(toast::launch_outcome_toast(
+                        &request.app_id,
+                        Err(&err.to_string()),
+                    ));
+                }
             }
             result
         }
@@ -601,6 +608,18 @@ fn ensure_background_tray() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Tests that change process environment variables must hold this lock.
+#[cfg(test)]
+mod test_env {
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    pub fn lock() -> MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
 }
 
 #[cfg(test)]
