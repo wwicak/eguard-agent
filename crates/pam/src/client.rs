@@ -1,11 +1,12 @@
+use agent_api::{AgentApiClient, CredentialStore};
 use anyhow::{anyhow, Context, Result};
-use reqwest::Client;
+use reqwest::{Method, Response};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct PamHttpClient {
-    http: Client,
-    base_url: String,
+    api: AgentApiClient,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,191 +191,227 @@ pub struct BastionProfileRecord {
 }
 
 impl PamHttpClient {
-    pub fn new(base_url: impl Into<String>) -> Result<Self> {
-        let http = Client::builder().build().context("build pam http client")?;
+    /// Uses the credentials the agent service shares with the tray.
+    pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
+        Self::with_credentials(base_url, CredentialStore::shared())
+    }
+
+    pub fn with_credentials(
+        base_url: impl AsRef<str>,
+        credentials: CredentialStore,
+    ) -> Result<Self> {
         Ok(Self {
-            http,
-            base_url: base_url.into(),
+            api: AgentApiClient::new(base_url.as_ref(), credentials, None)?,
         })
     }
 
     pub async fn checkout(&self, req: &CheckoutRequest) -> Result<CheckoutEnvelope> {
-        let url = format!(
-            "{}/api/v1/ztna/pam/checkouts",
-            self.base_url.trim_end_matches('/')
-        );
-        let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
-            .await
-            .context("send pam checkout request")?;
+        let request = self.api.post_as_agent("/pam/checkouts", req)?;
+        let resp = self.api.send(request, "pam checkout request").await?;
         if matches!(resp.status().as_u16(), 202 | 403 | 409) {
-            let deny = resp
-                .json::<CheckoutEnvelope>()
-                .await
-                .context("decode pam pending/deny response")?;
-            return Ok(deny);
+            return decode(resp, "pam pending/deny response").await;
         }
-        if !resp.status().is_success() {
-            return Err(anyhow!("pam checkout failed: status={}", resp.status()));
-        }
-        resp.json::<CheckoutEnvelope>()
-            .await
-            .context("decode pam checkout response")
+        decode(
+            ensure_success(resp, "pam checkout")?,
+            "pam checkout response",
+        )
+        .await
     }
 
     pub async fn list_checkouts(&self) -> Result<ListCheckoutsEnvelope> {
-        let url = format!(
-            "{}/api/v1/ztna/pam/checkouts",
-            self.base_url.trim_end_matches('/')
-        );
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .context("send pam list checkouts request")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "pam list checkouts failed: status={}",
-                resp.status()
-            ));
-        }
-        resp.json::<ListCheckoutsEnvelope>()
-            .await
-            .context("decode pam list checkouts response")
+        let request = self.api.request(Method::GET, "/pam/checkouts")?;
+        let resp = self.api.send(request, "pam list checkouts request").await?;
+        decode(
+            ensure_success(resp, "pam list checkouts")?,
+            "pam list checkouts response",
+        )
+        .await
     }
 
     pub async fn approval_status(&self, challenge_id: &str) -> Result<ApprovalStatusEnvelope> {
-        let url = format!(
-            "{}/api/v1/ztna/tunnel/approval-status",
-            self.base_url.trim_end_matches('/')
-        );
+        let request = self
+            .api
+            .request(Method::GET, "/tunnel/approval-status")?
+            .query(&[("challenge_id", challenge_id)]);
         let resp = self
-            .http
-            .get(&url)
-            .query(&[("challenge_id", challenge_id)])
-            .send()
-            .await
-            .context("send pam approval status request")?;
+            .api
+            .send(request, "pam approval status request")
+            .await?;
         if matches!(resp.status().as_u16(), 200 | 409) {
-            return resp
-                .json::<ApprovalStatusEnvelope>()
-                .await
-                .context("decode pam approval status response");
+            return decode(resp, "pam approval status response").await;
         }
-        Err(anyhow!("pam approval status failed: status={}", resp.status()))
+        Err(anyhow!(
+            "pam approval status failed: status={}",
+            resp.status()
+        ))
     }
 
     pub async fn checkin(&self, checkout_id: i64, reason: Option<&str>) -> Result<()> {
-        let url = format!(
-            "{}/api/v1/ztna/pam/checkouts/{}/checkin",
-            self.base_url.trim_end_matches('/'),
-            checkout_id
-        );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({ "reason": reason.unwrap_or("") }))
-            .send()
-            .await
-            .context("send pam checkin request")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("pam checkin failed: status={}", resp.status()));
-        }
-        Ok(())
+        let request = self
+            .api
+            .request(
+                Method::POST,
+                &format!("/pam/checkouts/{checkout_id}/checkin"),
+            )?
+            .json(&serde_json::json!({ "reason": reason.unwrap_or("") }));
+        let resp = self.api.send(request, "pam checkin request").await?;
+        ensure_success(resp, "pam checkin").map(drop)
     }
 
     pub async fn create_browser_terminal_session(
         &self,
         req: &BrowserTerminalSessionRequest,
     ) -> Result<BrowserTerminalSessionEnvelope> {
-        let url = format!(
-            "{}/api/v1/ztna/browser-terminal/session",
-            self.base_url.trim_end_matches('/'),
-        );
+        let request = self.api.post_as_agent("/browser-terminal/session", req)?;
         let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
-            .await
-            .context("send browser terminal session request")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "browser terminal session failed: status={}",
-                resp.status()
-            ));
-        }
-        resp.json::<BrowserTerminalSessionEnvelope>()
-            .await
-            .context("decode browser terminal session response")
+            .api
+            .send(request, "browser terminal session request")
+            .await?;
+        decode(
+            ensure_success(resp, "browser terminal session")?,
+            "browser terminal session response",
+        )
+        .await
     }
 
     pub async fn create_bastion_session(
         &self,
         req: &BastionSessionRequest,
     ) -> Result<BastionSessionEnvelope> {
-        let url = format!(
-            "{}/api/v1/ztna/bastion-sessions",
-            self.base_url.trim_end_matches('/'),
-        );
-        let resp = self
-            .http
-            .post(&url)
-            .json(req)
-            .send()
-            .await
-            .context("send bastion session request")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("bastion session failed: status={}", resp.status()));
-        }
-        resp.json::<BastionSessionEnvelope>()
-            .await
-            .context("decode bastion session response")
+        let request = self.api.post_as_agent("/bastion-sessions", req)?;
+        let resp = self.api.send(request, "bastion session request").await?;
+        decode(
+            ensure_success(resp, "bastion session")?,
+            "bastion session response",
+        )
+        .await
     }
 
     pub async fn touch_bastion_session_connected(&self, session_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/api/v1/ztna/bastion-sessions/{}/connected",
-            self.base_url.trim_end_matches('/'),
-            session_id.trim()
-        );
+        let path = format!("/bastion-sessions/{}/connected", session_id.trim());
+        let request = self.api.request(Method::POST, &path)?;
         let resp = self
-            .http
-            .post(&url)
-            .send()
-            .await
-            .context("send bastion session connected request")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "bastion session connected failed: status={}",
-                resp.status()
-            ));
-        }
-        Ok(())
+            .api
+            .send(request, "bastion session connected request")
+            .await?;
+        ensure_success(resp, "bastion session connected").map(drop)
     }
 
     pub async fn close_bastion_session(&self, session_id: &str) -> Result<()> {
-        let url = format!(
-            "{}/api/v1/ztna/bastion-sessions/{}",
-            self.base_url.trim_end_matches('/'),
-            session_id.trim()
-        );
+        let path = format!("/bastion-sessions/{}", session_id.trim());
+        let request = self.api.request(Method::DELETE, &path)?;
         let resp = self
-            .http
-            .delete(&url)
-            .send()
-            .await
-            .context("send bastion session close request")?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "bastion session close failed: status={}",
-                resp.status()
-            ));
+            .api
+            .send(request, "bastion session close request")
+            .await?;
+        ensure_success(resp, "bastion session close").map(drop)
+    }
+}
+
+fn ensure_success(resp: Response, what: &str) -> Result<Response> {
+    if resp.status().is_success() {
+        Ok(resp)
+    } else {
+        Err(anyhow!("{what} failed: status={}", resp.status()))
+    }
+}
+
+async fn decode<T: DeserializeOwned>(resp: Response, what: &'static str) -> Result<T> {
+    resp.json().await.with_context(|| format!("decode {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_api::test_support::{store_with, MockServer};
+    use agent_api::{is_agent_auth_error, AGENT_ID_HEADER, AGENT_TOKEN_HEADER};
+
+    use super::*;
+
+    fn checkout_request() -> CheckoutRequest {
+        CheckoutRequest {
+            agent_id: "stale-id-from-agent-conf".into(),
+            app_id: "ssh-prod".into(),
+            credential_id: 7,
+            user_id: None,
+            reason: None,
+            requested_duration_min: None,
+            source_ip: None,
+            temp_token: None,
         }
-        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_call_uses_the_agent_route_and_both_headers() {
+        let server = MockServer::start(200, r#"{"status":"ok"}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), "agent-1", "token-1");
+        let client = PamHttpClient::with_credentials(server.url(), store).unwrap();
+
+        client.checkout(&checkout_request()).await.unwrap();
+        client.list_checkouts().await.unwrap();
+        client.approval_status("c 1").await.unwrap();
+        client.checkin(9, Some("done")).await.unwrap();
+        client
+            .create_browser_terminal_session(&BrowserTerminalSessionRequest {
+                agent_id: "stale".into(),
+                app_id: "ssh-prod".into(),
+                credential_id: 7,
+                user_id: None,
+                requested_duration_min: None,
+            })
+            .await
+            .unwrap();
+        client
+            .create_bastion_session(&BastionSessionRequest {
+                agent_id: "stale".into(),
+                app_id: "ssh-prod".into(),
+            })
+            .await
+            .unwrap();
+        client.touch_bastion_session_connected("s-1").await.unwrap();
+        client.close_bastion_session("s-1").await.unwrap();
+
+        let seen = server.requests();
+        let lines: Vec<&str> = seen.iter().map(|r| r.line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /api/v1/agent/ztna/pam/checkouts",
+                "GET /api/v1/agent/ztna/pam/checkouts",
+                "GET /api/v1/agent/ztna/tunnel/approval-status?challenge_id=c+1",
+                "POST /api/v1/agent/ztna/pam/checkouts/9/checkin",
+                "POST /api/v1/agent/ztna/browser-terminal/session",
+                "POST /api/v1/agent/ztna/bastion-sessions",
+                "POST /api/v1/agent/ztna/bastion-sessions/s-1/connected",
+                "DELETE /api/v1/agent/ztna/bastion-sessions/s-1",
+            ]
+        );
+        for request in &seen {
+            assert_eq!(request.header(AGENT_ID_HEADER), Some("agent-1"));
+            assert_eq!(request.header(AGENT_TOKEN_HEADER), Some("token-1"));
+            assert!(!request.body.contains("stale"), "{}", request.body);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_token_makes_no_request() {
+        let server = MockServer::start(200, "{}");
+        let dir = tempfile::tempdir().unwrap();
+        let client =
+            PamHttpClient::with_credentials(server.url(), CredentialStore::in_dir(dir.path()))
+                .unwrap();
+        let err = client.checkout(&checkout_request()).await.unwrap_err();
+        assert!(is_agent_auth_error(&err));
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn policy_denial_is_still_returned_as_a_decision() {
+        let server = MockServer::start(403, r#"{"status":"denied","reason":"hours"}"#);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), "agent-1", "t");
+        let client = PamHttpClient::with_credentials(server.url(), store).unwrap();
+        let denied = client.checkout(&checkout_request()).await.unwrap();
+        assert_eq!(denied.reason.as_deref(), Some("hours"));
     }
 }
