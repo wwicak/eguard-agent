@@ -31,7 +31,7 @@ impl AgentConfig {
             }
         }
         if let Some(v) = env_non_empty("EGUARD_ZTNA_CONTROLLER_BASE_URL") {
-            self.ztna_controller_base_url = v;
+            self.ztna_controller_base_url = agent_api::agent_api_base_url(&v);
         }
         if let Some(v) = env_non_empty("EGUARD_ZTNA_APP_ID") {
             self.ztna_app_id = Some(v);

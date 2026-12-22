@@ -348,7 +348,7 @@ impl Default for AgentConfig {
             self_protection_integrity_check_interval_secs: 60,
             self_protection_prevent_uninstall: true,
             ztna_enabled: false,
-            ztna_controller_base_url: "http://127.0.0.1:50054".to_string(),
+            ztna_controller_base_url: agent_api::DEFAULT_AGENT_API_BASE_URL.to_string(),
             ztna_app_id: None,
             ztna_agent_wg_public_key: None,
             ztna_forward_host: None,
