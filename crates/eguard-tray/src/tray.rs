@@ -226,12 +226,8 @@ fn build_menu() -> Result<(Menu, Vec<MenuAction>)> {
                 pending_entries.len()
             )
         }
-    } else if sessions.is_empty() {
-        "Status: Not connected".to_string()
-    } else if sessions.len() == 1 {
-        "Status: Connected · 1 active session".to_string()
     } else {
-        format!("Status: Connected · {} active sessions", sessions.len())
+        crate::ui_model::open_applications_label(sessions.len())
     };
     menu.append(&MenuItem::new(&connection_label, false, None))?;
     let dlp = DlpState::load_default().unwrap_or_default();
@@ -1028,7 +1024,11 @@ fn current_tooltip() -> Option<String> {
         ));
     }
     if sessions.is_empty() {
-        return Some(format!("eGuard ZTNA\nStatus: Not connected{}", dlp_line));
+        return Some(format!(
+            "eGuard ZTNA\n{}{}",
+            crate::ui_model::open_applications_label(0),
+            dlp_line
+        ));
     }
 
     let total_rx: i64 = sessions
@@ -1040,8 +1040,8 @@ fn current_tooltip() -> Option<String> {
         .map(|session| session.bytes_tx.unwrap_or(0))
         .sum();
     Some(format!(
-        "eGuard ZTNA\nStatus: Connected ({})\nIncoming: {}\nOutgoing: {}{}",
-        sessions.len(),
+        "eGuard ZTNA\n{}\nReceived: {}\nSent: {}{}",
+        crate::ui_model::open_applications_label(sessions.len()),
         format_bytes(total_rx),
         format_bytes(total_tx),
         dlp_line

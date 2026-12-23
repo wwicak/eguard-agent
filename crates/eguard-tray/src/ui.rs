@@ -16,8 +16,9 @@ use wry::{WebView, WebViewBuilder};
 
 use crate::app::set_tray_autostart;
 use crate::launcher::{
-    bookmark_uses_bastion, cleanup_pam_launch, disconnect_session, launch_bookmark,
-    launch_launch_request_with_session_fallback, prefers_bastion_launcher, record_launch_failure,
+    bookmark_uses_bastion, cleanup_pam_launch, custom_client_exists, disconnect_session,
+    find_launch_clients, launch_bookmark, launch_launch_request_with_session_fallback,
+    prefers_bastion_launcher, record_launch_failure,
 };
 use crate::protocol::LaunchRequest;
 use crate::session_lifecycle::{is_pending_approval_error, pam_session_id};
@@ -31,10 +32,10 @@ use crate::state::{
 };
 use crate::toast::{launch_outcome_toast, notify_toast};
 use crate::ui_model::{
-    build_ui_apps, dns_targets, effective_launcher_override, export_folder_name,
-    gateway_handshake_ok, normalize_proto, parse_server_endpoint, parse_wg_handshakes,
-    remember_app_choice, set_favorite, validate_preferences, BookmarkExtrasFile, UiApp,
-    MANUAL_CREDENTIAL_ID,
+    agent_status, build_ui_apps, describe_launch_failure, dns_targets, effective_launcher_override,
+    export_folder_name, gateway_handshake_ok, normalize_proto, parse_server_endpoint,
+    parse_wg_handshakes, remember_app_choice, resolve_clients, set_favorite, validate_preferences,
+    BookmarkExtrasFile, LaunchFailure, ProtocolResolution, UiApp, MANUAL_CREDENTIAL_ID,
 };
 use crate::uninstall::uninstall_agent_with_token;
 
@@ -982,6 +983,10 @@ struct UiState {
     browse_result: Option<BrowseResult>,
     uninstall_status: Option<UninstallStatus>,
     pending_requests: Vec<LaunchRequestEntry>,
+    /// Plain-language cause for every failed entry in `pending_requests`.
+    launch_failures: Vec<LaunchFailure>,
+    /// What each client choice in Settings starts on this computer.
+    client_resolution: Vec<ProtocolResolution>,
     command_queue_depth: usize,
     dlp: DlpState,
     dlp_acknowledged: bool,
@@ -1086,31 +1091,31 @@ fn load_ui_state() -> UiState {
         errors.push("Tray heartbeat looks stale; tray watchdog may restart it soon".to_string());
     }
 
-    let waiting = pending_requests
+    let device = load_device_info();
+    let session_age = diagnostics
         .iter()
-        .any(|entry| entry.status.eq_ignore_ascii_case("waiting_for_approval"));
-    let connecting = pending_requests.iter().any(|entry| {
-        entry.status.eq_ignore_ascii_case("connecting")
-            || entry.status.eq_ignore_ascii_case("connecting_bastion")
-    });
-    let (status, status_label) =
-        if !errors.is_empty() && bookmarks.is_empty() && sessions.is_empty() {
-            ("error", "State load failed")
-        } else if !errors.is_empty() || stale {
-            ("degraded", "Degraded / stale state")
-        } else if waiting {
-            ("waiting", "Waiting for approval")
-        } else if connecting {
-            ("connecting", "Connecting")
-        } else if !sessions.is_empty() {
-            ("connected", "Connected")
-        } else {
-            ("not_connected", "Not connected")
-        };
+        .find(|diag| diag.name == "Sessions")
+        .and_then(|diag| diag.age_seconds);
+    let (status, status_label) = agent_status(&device.agent_service, session_age);
+    let launch_failures = pending_requests
+        .iter()
+        .filter(|entry| {
+            !["waiting_for_approval", "connecting", "connecting_bastion"]
+                .iter()
+                .any(|status| entry.status.trim().eq_ignore_ascii_case(status))
+        })
+        .map(|entry| describe_launch_failure(&entry.app_id, &entry.message))
+        .collect();
+    let client_resolution = resolve_clients(
+        &preferences,
+        &find_launch_clients(),
+        |path| Path::new(path).is_file(),
+        custom_client_exists,
+    );
 
     UiState {
         status: status.to_string(),
-        status_label: status_label.to_string(),
+        status_label,
         loaded_at_unix: now,
         degraded: !errors.is_empty() || stale,
         errors,
@@ -1133,11 +1138,13 @@ fn load_ui_state() -> UiState {
         browse_result: lock(&BROWSE_RESULT).clone(),
         uninstall_status: lock(&UNINSTALL_STATUS).clone(),
         pending_requests,
+        launch_failures,
+        client_resolution,
         command_queue_depth,
         dlp,
         dlp_acknowledged,
         logs: load_logs(),
-        device: load_device_info(),
+        device,
     }
 }
 

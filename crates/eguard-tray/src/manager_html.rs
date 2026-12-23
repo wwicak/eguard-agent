@@ -33,6 +33,7 @@ mod tests {
             "settings",
             "diagnostic",
             "logs",
+            "uninstall",
         ] {
             assert!(
                 html.contains(&format!("<section id=\"{tab}\" class=\"tab")),
@@ -48,6 +49,13 @@ mod tests {
             "test_connection",
             "export_logs",
             "disconnect",
+            "disconnect_all",
+            "open_app",
+            "retry_app",
+            "acknowledge_dlp",
+            "browse_executable",
+            "uninstall_with_token",
+            "refresh",
         ] {
             assert!(
                 html.contains(&format!("type:'{message}'"))
@@ -65,6 +73,16 @@ mod tests {
         ] {
             assert!(html.contains(marker), "missing marker {marker}");
         }
+    }
+
+    #[test]
+    fn manager_html_loads_nothing_external_and_has_no_em_dash() {
+        let html = manager_html();
+        assert!(html.contains("default-src 'self' 'unsafe-inline' data:"));
+        for external in ["src=\"http", "href=\"http", "url(http", "@import"] {
+            assert!(!html.contains(external), "external resource: {external}");
+        }
+        assert!(!html.contains('\u{2014}'));
     }
 
     #[test]

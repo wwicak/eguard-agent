@@ -10,8 +10,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::state::{
-    render_args, AppPreferences, ArgContext, BookmarkEntry, LauncherChoice, ProtocolClients,
-    TrayPreferences,
+    render_args, resolve_launcher, AppPreferences, ArgContext, BookmarkEntry, LauncherChoice,
+    ProtocolClients, TrayPreferences,
 };
 
 /// Account the user may pick in "Connect with…" (server `credentials[]`).
@@ -63,6 +63,8 @@ pub struct UiApp {
     pub denied: bool,
     /// Effective launcher (`auto`, built-in id or `custom:<id>`) from preferences.
     pub launcher: String,
+    /// The server opens this app in the browser, so local client choices do not apply.
+    pub server_session: bool,
 }
 
 /// Manual credential entry in "Connect with…" (no PAM credential injection).
@@ -161,6 +163,7 @@ pub fn build_ui_apps(
                 policy_decision,
                 policy_reason: extra.and_then(|e| e.policy_reason.clone()),
                 launcher,
+                server_session: crate::launcher::bookmark_uses_bastion(&bookmark),
                 bookmark,
             }
         })
@@ -381,6 +384,347 @@ pub fn dns_targets(bookmarks: &[BookmarkEntry], limit: usize) -> Vec<String> {
 
 pub fn export_folder_name(now_unix: i64) -> String {
     format!("eGuard-logs-{now_unix}")
+}
+
+/// Why an application did not open, in words for office staff. `detail` is the
+/// raw text; the page shows it once, under "Technical details".
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LaunchFailure {
+    pub app_id: String,
+    pub title: String,
+    pub next_step: String,
+    /// The fix is in Settings (client missing, wrong path).
+    pub open_settings: bool,
+    pub detail: String,
+}
+
+const ASK_ADMIN_DETAILS: &str =
+    "Retry. If it fails again, send the technical details below to your administrator.";
+const FIX_CLIENT: &str = "Check the client in Settings, then retry.";
+
+/// Map a recorded launch error to a plain sentence and a next step. Only causes
+/// the launch code really produces are listed; anything else stays generic.
+pub fn describe_launch_failure(app_id: &str, message: &str) -> LaunchFailure {
+    let (title, next_step, open_settings) = explain_launch_error(message);
+    LaunchFailure {
+        app_id: app_id.to_string(),
+        title: title.to_string(),
+        next_step: next_step.to_string(),
+        open_settings,
+        detail: message.trim().to_string(),
+    }
+}
+
+fn explain_launch_error(message: &str) -> (&'static str, &'static str, bool) {
+    let text = message.trim().to_ascii_lowercase();
+    let has = |needle: &str| text.contains(needle);
+
+    // Registration (agent-api `AgentAuthError`).
+    if has("not registered for ztna access") {
+        return (
+            "This device is not registered for application access yet.",
+            "Ask your administrator for a new eGuard installer and install it again.",
+            false,
+        );
+    }
+    if has("did not accept this device's ztna registration") {
+        return (
+            "The server no longer accepts this device's registration.",
+            "Ask your administrator for a new eGuard installer and install it again.",
+            false,
+        );
+    }
+
+    // Approval and account checkout.
+    if has("pam denied:") || has("pam checkout denied:") {
+        return (
+            "You are not allowed to use the account for this application.",
+            "Ask your administrator for access, then retry.",
+            false,
+        );
+    }
+    if let Some(outcome) = text.strip_prefix("request ") {
+        return match outcome {
+            "denied" | "deny" => (
+                "Your request was not approved.",
+                "Ask your administrator why, then retry to send a new request.",
+                false,
+            ),
+            "expired" => (
+                "Your request expired before it was approved.",
+                "Retry to send a new request.",
+                false,
+            ),
+            _ => (
+                "Your request ended without access.",
+                "Retry to send a new request.",
+                false,
+            ),
+        };
+    }
+
+    // Local clients.
+    if has("putty cannot use the supplied pem private key") {
+        return (
+            "PuTTY cannot use the key for this account.",
+            "Choose OpenSSH under Connect with, or change the SSH client in Settings.",
+            true,
+        );
+    }
+    if has("putty client `putty.exe` not found") {
+        return ("PuTTY is not installed on this computer.", FIX_CLIENT, true);
+    }
+    if has("openssh client `ssh.exe` not found") {
+        return (
+            "OpenSSH is not installed on this computer.",
+            FIX_CLIENT,
+            true,
+        );
+    }
+    if has("remote desktop (mstsc.exe) is not available") {
+        return (
+            "Remote Desktop was not found on this computer.",
+            FIX_CLIENT,
+            true,
+        );
+    }
+    if has("no vnc viewer found") {
+        return (
+            "No VNC viewer is installed on this computer.",
+            "Install one or set its path in Settings, then retry.",
+            true,
+        );
+    }
+    if has("not found at `") || has("custom client executable not found") {
+        return (
+            "The program chosen to open this application was not found.",
+            "Correct its path in Settings, then retry.",
+            true,
+        );
+    }
+    if has("launch custom client")
+        || has("resolve custom client executable")
+        || (text.starts_with("launch ") && has(" client"))
+    {
+        return (
+            "The program that opens this application did not start.",
+            FIX_CLIENT,
+            true,
+        );
+    }
+    if has("open browser for") || has("shellexecutew") {
+        return (
+            "Your web browser did not open.",
+            "Check the default browser in Windows settings, then retry.",
+            false,
+        );
+    }
+    if has("cmdkey") {
+        return (
+            "Windows could not prepare the Remote Desktop sign-in.",
+            ASK_ADMIN_DETAILS,
+            false,
+        );
+    }
+
+    // Server configuration and answers.
+    if has("browser terminal requires credential_id") {
+        return (
+            "The browser terminal needs a saved account.",
+            "Choose an account or another client under Connect with.",
+            false,
+        );
+    }
+    if has("resolve server base url") {
+        return (
+            "This device does not know which eGuard server to use.",
+            "Ask your administrator to check the eGuard setup on this device.",
+            false,
+        );
+    }
+    if [
+        "rdp bastion broker is not available",
+        "bastion session missing",
+        "bastion proxy session missing",
+        "browser terminal missing",
+        "recorded rdp session",
+        "pam checkout missing",
+    ]
+    .iter()
+    .any(|needle| has(needle))
+    {
+        return (
+            "The server could not prepare a session for this application.",
+            "Ask your administrator to check the account linked to this application.",
+            false,
+        );
+    }
+    if let Some((_, status)) = text.split_once("failed: status=") {
+        return match status.as_bytes().first() {
+            Some(b'5') => (
+                "The eGuard server had a problem with this request.",
+                "Wait a moment, then retry. If it fails again, tell your administrator.",
+                false,
+            ),
+            _ => (
+                "The eGuard server refused this request.",
+                "Ask your administrator to check your access to this application.",
+                false,
+            ),
+        };
+    }
+    if has("error sending request") {
+        return (
+            "This device could not reach the eGuard server.",
+            "Check your network connection, then retry.",
+            false,
+        );
+    }
+    if text.starts_with("decode ") {
+        return (
+            "The eGuard server sent an answer this version cannot read.",
+            ASK_ADMIN_DETAILS,
+            false,
+        );
+    }
+    if has("unsupported launch target")
+        || has("parse launch uri")
+        || has("unsupported scheme")
+        || has("unsupported action")
+        || has("invalid port")
+        || has("invalid credential_id")
+    {
+        return (
+            "This application is set up in a way eGuard cannot open.",
+            "Ask your administrator to check the application settings.",
+            false,
+        );
+    }
+    ("The application did not open.", ASK_ADMIN_DETAILS, false)
+}
+
+/// Session count for the tray menu and tooltip, in the words the window uses.
+pub fn open_applications_label(count: usize) -> String {
+    match count {
+        0 => "No applications open".to_string(),
+        1 => "1 application open".to_string(),
+        _ => format!("{count} applications open"),
+    }
+}
+
+/// What the window may claim about the agent: its Windows service state and the
+/// age of the state it writes. There is no server-connection signal here.
+pub fn agent_status(service: &str, session_age_seconds: Option<u64>) -> (&'static str, String) {
+    match service.trim().to_ascii_uppercase().as_str() {
+        "RUNNING" => match session_age_seconds {
+            Some(age) if age > 300 => (
+                "stale",
+                format!("Agent running, data is {} min old", age / 60),
+            ),
+            _ => ("running", "Agent running".to_string()),
+        },
+        "START_PENDING" | "CONTINUE_PENDING" => ("starting", "Agent starting".to_string()),
+        "STOPPED" | "STOP_PENDING" | "PAUSED" | "PAUSE_PENDING" => {
+            ("stopped", "Agent stopped".to_string())
+        }
+        _ => ("unknown", "Agent status unknown".to_string()),
+    }
+}
+
+/// Executables a launch without a configured path would start right now.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchClients {
+    pub putty: Option<String>,
+    pub openssh: Option<String>,
+    pub mstsc: Option<String>,
+    pub vncviewer: Option<String>,
+}
+
+/// What one choice in Settings starts.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ClientResolution {
+    /// Value stored in preferences: `auto`, a built-in id or `custom:<id>`.
+    pub launcher: String,
+    /// Built-in id that `auto` stands for; equals `launcher` otherwise.
+    pub client: String,
+    pub path: Option<String>,
+    /// `false` means a launch fails because the program is missing.
+    pub found: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProtocolResolution {
+    pub proto: &'static str,
+    /// Saved choice after stale values fall back, as a launch resolves it.
+    pub launcher: String,
+    pub options: Vec<ClientResolution>,
+}
+
+/// Resolve every choice in Settings with the rules the launch code uses.
+pub fn resolve_clients(
+    preferences: &TrayPreferences,
+    installed: &LaunchClients,
+    file_exists: impl Fn(&str) -> bool,
+    custom_exists: impl Fn(&str) -> bool,
+) -> Vec<ProtocolResolution> {
+    ["ssh", "rdp", "vnc", "web"]
+        .into_iter()
+        .filter_map(|proto| {
+            let clients = preferences.clients.for_proto(proto)?;
+            let builtin = |launcher: &str, id: &str| {
+                let (path, found) = match (id, clients.configured_path(id)) {
+                    // These open in the browser; there is no program to look up.
+                    ("html5" | "system", _) => (None, true),
+                    // A configured path never falls back to another program.
+                    (_, Some(path)) => {
+                        let found = file_exists(&path);
+                        (Some(path), found)
+                    }
+                    (_, None) => {
+                        let path = match id {
+                            "putty" => installed.putty.clone(),
+                            "openssh" => installed.openssh.clone(),
+                            "mstsc" => installed.mstsc.clone(),
+                            "vncviewer" => installed.vncviewer.clone(),
+                            _ => None,
+                        };
+                        let found = path.is_some();
+                        (path, found)
+                    }
+                };
+                ClientResolution {
+                    launcher: launcher.to_string(),
+                    client: id.to_string(),
+                    path,
+                    found,
+                }
+            };
+            let auto_id = match proto {
+                // Same order as `pam::launch::resolve_ssh_launch_mode`.
+                "ssh" if installed.putty.is_some() => "putty",
+                "ssh" => "openssh",
+                "rdp" => "mstsc",
+                "vnc" => "vncviewer",
+                _ => "system",
+            };
+            let mut options = vec![builtin("auto", auto_id)];
+            options.extend(builtin_launchers(proto).iter().map(|id| builtin(id, id)));
+            options.extend(clients.custom.iter().map(|custom| {
+                let launcher = format!("custom:{}", custom.id);
+                ClientResolution {
+                    client: launcher.clone(),
+                    launcher,
+                    path: Some(custom.path.clone()),
+                    found: custom_exists(&custom.path),
+                }
+            }));
+            Some(ProtocolResolution {
+                proto,
+                launcher: launcher_value(&resolve_launcher(preferences, proto, "")),
+                options,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
