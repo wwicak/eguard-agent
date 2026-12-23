@@ -423,7 +423,7 @@ function connectWithForm(b){
   const accounts = (creds.length ? creds.map(c => [String(c.id), credLabel(c) + (c.username && c.label ? ' (' + c.username + ')' : '') + (c.id === b.default_credential_id ? ', default' : '')]) : [['', 'Default account']])
     .concat([['0', 'Manual: type the sign-in yourself']]);
   return '<div class="with-form" id="cwpanel" role="group" aria-label="Connect with">' +
-    (b.server_session ? '<p class="muted">Opens in your web browser through the eGuard server.</p>' :
+    (b.server_session ? '<p class="muted">Opens ' + (b.protocol === 'ssh' ? 'with your SSH client' : 'in your web browser') + ' through the eGuard server.</p>' :
       '<div class="field"><label for="cwLauncher">Client</label><select id="cwLauncher" data-in="cwLauncher">' + options(clients, ui.cw.launcher) + '</select></div>') +
     '<div class="field"><label for="cwCred">Account</label><select id="cwCred" data-in="cwCred">' + options(accounts, ui.cw.credential) + '</select></div>' +
     '<label class="check"><input type="checkbox" id="cwRemember" data-in="cwRemember"' + (ui.cw.remember ? ' checked' : '') + '> Remember for this app</label>' +
@@ -461,7 +461,7 @@ function appDetail(b){
   const actions = appActions(state, b, sess), raw = state === 'failed' ? failureFor(b, pending).detail : '';
   const rows = [['Address', address(b) || 'Not set'], ['Type', typeName(b)]];
   if(sess) rows.push(['Open for', fmtDuration(sess.started_at)], ['Received', fmtBytes(sess.bytes_rx)], ['Sent', fmtBytes(sess.bytes_tx)]);
-  else if(state !== 'denied') rows.push(['Opens with', b.server_session ? 'Web browser, through the eGuard server' : clientSummary(b.protocol, b.launcher) + (remembered && remembered.launcher ? ', remembered for this app' : '') + (keyNote(b.protocol, b.launcher) ? '. ' + keyNote(b.protocol, b.launcher) : '')]);
+  else if(state !== 'denied') rows.push(['Opens with', b.server_session ? (b.protocol === 'ssh' ? 'SSH client' : 'Web browser') + ', through the eGuard server' : clientSummary(b.protocol, b.launcher) + (remembered && remembered.launcher ? ', remembered for this app' : '') + (keyNote(b.protocol, b.launcher) ? '. ' + keyNote(b.protocol, b.launcher) : '')]);
   if(creds.length) rows.push([creds.length === 1 ? 'Account' : 'Accounts', creds.map(credLabel).join(', ')]);
   if(b.description) rows.push(['Description', b.description]);
   const tech = [['Application ID', b.app_id], ['Last availability check', {up:'Answered', down:'No answer'}[String(b.health_status || '').toLowerCase()] || 'Not known']];

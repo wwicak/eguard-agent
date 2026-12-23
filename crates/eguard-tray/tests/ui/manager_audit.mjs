@@ -133,6 +133,9 @@ await load(viaServer);
 ok(await has('#appdetail', 'Web browser, through the eGuard server') && !(await has('#appdetail', 'Remote Desktop')), 'a server session is not described as a local client');
 await click('[data-act=openWith]'); ok(await ev(`document.activeElement.id === 'cwCred' && !document.getElementById('cwLauncher')`), 'a server session offers accounts, not clients'); await shot('server-session');
 await clickSends('[data-act=connectWith]', { type: 'connect_with', app_id: 'win-ad', launcher: 'default' });
+viaServer.bookmarks[0].protocol = 'ssh'; await load(viaServer);
+ok(await has('#appdetail', 'SSH client, through the eGuard server') && !(await has('#appdetail', 'Web browser')), 'a recorded SSH session names the SSH client');
+await load(viaServer);
 ok(await ev(`[...document.querySelectorAll('.app-row .badge')].every(b => b.offsetHeight < 26)`), 'badges keep their height beside a wrapped name');
 
 await load(normal(), 'settings'); await shot('settings');

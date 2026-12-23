@@ -780,24 +780,7 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
         }
         BastionLaunchKind::SshProxy => {
             let session = envelope.session.as_ref().expect("kind implies session");
-            launch_ssh_request(&SshLaunchRequest {
-                    target: session.proxy_host.trim().to_string(),
-                    port: Some(session.proxy_port as u16),
-                    user: Some(session.proxy_username.trim().to_string()),
-                    launcher: Some("putty".to_string()),
-                    password: Some(if !session.proxy_password.trim().is_empty() {
-                        session.proxy_password.trim().to_string()
-                    } else {
-                        session.access_token.trim().to_string()
-                    }),
-                    private_key_pem: None,
-                    passphrase: None,
-                    client_path: TrayPreferences::load_default()
-                        .unwrap_or_default()
-                        .clients
-                        .builtin_path("ssh", "putty"),
-            })
-            .map(|_| ())
+            launch_ssh_proxy_session(request, session)
         }
         BastionLaunchKind::RdpUnavailable => Err(anyhow!(
             "RDP bastion broker is not available for this session (check that a PAM credential is linked to the application)"
@@ -813,6 +796,55 @@ fn launch_bastion_session(request: &LaunchRequest) -> Result<()> {
         let _ = clear_launch_request_entry(&request.app_id);
     }
     outcome
+}
+
+/// Open the SSH client against the server's recording proxy. The password is the
+/// one-time session password, never the target account's.
+fn launch_ssh_proxy_session(request: &LaunchRequest, session: &BastionSessionRecord) -> Result<()> {
+    let preferences = TrayPreferences::load_default().unwrap_or_default();
+    let configured_putty = preferences.clients.builtin_path("ssh", "putty");
+    let client = ssh_proxy_client(
+        &crate::prefs::resolve_launcher(&preferences, "ssh", &request.app_id),
+        configured_putty.is_some() || pam::launch::find_putty().is_some(),
+    );
+    let password = [&session.proxy_password, &session.access_token]
+        .into_iter()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(str::to_string);
+    let outcome = launch_ssh_request(&SshLaunchRequest {
+        target: session.proxy_host.trim().to_string(),
+        port: Some(session.proxy_port as u16),
+        user: Some(session.proxy_username.trim().to_string()),
+        launcher: Some(client.to_string()),
+        password,
+        private_key_pem: None,
+        passphrase: None,
+        client_path: preferences.clients.builtin_path("ssh", client),
+    })?;
+    info!(app_id = %request.app_id, session_id = %session.session_id, client, "opened recorded SSH session");
+    if let Some(mut child) = outcome.child {
+        // ssh reads the password file only when asked for a password, so remove
+        // it here in case the connection failed earlier.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            for path in outcome.cleanup_paths {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// PuTTY when it is available, as for other SSH launches, and otherwise the
+/// OpenSSH client that ships with Windows. Choosing OpenSSH always wins.
+fn ssh_proxy_client(choice: &crate::prefs::LauncherChoice, putty_available: bool) -> &'static str {
+    use crate::prefs::LauncherChoice;
+    match choice {
+        LauncherChoice::BuiltIn("openssh") => "openssh",
+        _ if putty_available => "putty",
+        _ => "openssh",
+    }
 }
 
 /// How a bastion session response is launched locally.
@@ -1851,6 +1883,19 @@ mod tests {
             super::resolve_request_launcher(&prefs, &request),
             LauncherChoice::Auto
         );
+    }
+
+    #[test]
+    fn recorded_ssh_uses_openssh_without_putty_or_when_chosen() {
+        use crate::prefs::LauncherChoice;
+        for (choice, putty_available, expected) in [
+            (LauncherChoice::Auto, true, "putty"),
+            (LauncherChoice::Auto, false, "openssh"),
+            (LauncherChoice::BuiltIn("putty"), false, "openssh"),
+            (LauncherChoice::BuiltIn("openssh"), true, "openssh"),
+        ] {
+            assert_eq!(super::ssh_proxy_client(&choice, putty_available), expected);
+        }
     }
 
     #[test]
