@@ -490,7 +490,37 @@ try {
     if ($PackageKind -eq 'msi') {
         Stop-AgentService -ServiceName $serviceName
         Write-Log "installing MSI package"
-        $msiProcess = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $pkgPath, '/qn', '/norestart') -Wait -NoNewWindow -PassThru
+        # Windows Installer refuses a registered product under another file name
+        # (error 1316) and keeps its files unless a reinstall is requested, so
+        # repeat the registered name and ask for a full reinstall in that case.
+        $msiName = "eguard-agent-$TargetVersion-x64.msi"
+        $msiExtraArgs = @()
+        try {
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $database = $installer.OpenDatabase($pkgPath, 0)
+            $view = $database.OpenView("SELECT Value FROM Property WHERE Property='ProductCode'")
+            [void]$view.Execute()
+            $productCode = [string]$view.Fetch().StringData(1)
+            [void]$view.Close()
+            if ($installer.ProductState($productCode) -eq 5) {
+                $registeredName = [string]$installer.ProductInfo($productCode, 'PackageName')
+                if ($registeredName) { $msiName = Split-Path -Leaf $registeredName }
+                $msiExtraArgs = @('REINSTALL=ALL', 'REINSTALLMODE=vamus')
+                Write-Log "version $TargetVersion is already registered; reinstalling as $msiName"
+            }
+        }
+        catch {
+            Write-Log "could not read the installed product state: $($_.Exception.Message)"
+        }
+        finally {
+            # The open database would keep the package locked for msiexec.
+            $view = $null; $database = $null; $installer = $null
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        }
+        $msiPath = Join-Path $artifactDir $msiName
+        Copy-Item -Path $pkgPath -Destination $msiPath -Force
+        [void](Verify-FileHash -Path $msiPath -ExpectedSha256 $ExpectedSha256)
+        $msiProcess = Start-Process -FilePath 'msiexec.exe' -ArgumentList (@('/i', ('"' + $msiPath + '"'), '/qn', '/norestart') + $msiExtraArgs) -Wait -NoNewWindow -PassThru
         if ($msiProcess.ExitCode -ne 0 -and $msiProcess.ExitCode -ne 3010) {
             throw "msi package install failed with exit code $($msiProcess.ExitCode)"
         }
