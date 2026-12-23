@@ -130,6 +130,7 @@ await load(STATES.stopped(), 'device'); ok(await has('#deviceinfo', '1 of 2 heal
 
 await load(normal(), 'settings'); await shot('settings');
 ok(await has('.proto[data-key=ssh]', 'Opens with PuTTY') && await has('.proto[data-key=vnc]', 'Not found'), 'summary shows what Auto resolves to');
+ok(await has('.proto[data-key=ssh]', 'private key open in OpenSSH') && !(await has('.proto[data-key=rdp]', 'private key')), 'the private key exception to Auto is stated');
 await clickSends('[data-act=detectClients]', { type: 'detect_clients' });
 await click('.proto[data-key=ssh] summary'); await click('.proto[data-key=rdp] summary');
 await clickSends('.proto[data-key=ssh] [data-act=testClient]', { type: 'test_client', proto: 'ssh', launcher: 'auto' });
@@ -175,6 +176,25 @@ await clickSends('#uninstallButton', { type: 'uninstall_with_token', token: 'sam
 ok(await ev(`uninstallToken.value`) === '' && await ev(`uninstallButton.getAttribute('aria-disabled')`) === 'true', 'token cleared and button held');
 await push({ ...normal(), uninstall_status: { running: false, ok: false, message: 'Token rejected', at_unix: 1 } }); ok(await has('#uninstallMessage', 'Token rejected'), 'uninstall failure shown'); await shot('uninstall-failed');
 
+// Remaining controls: notice bar, Support navigation, Cancel, Back, detected clients, typed paths.
+const refused = { ...normal(), last_action: { kind: 'set_favorite', ok: false, message: 'sample raw text', at_unix: 5 } };
+await load(refused);
+ok(await has('#notices', 'favorite was not saved') && !(await has('#notices', 'sample raw text')), 'failed action has a plain notice'); await shot('state-action-failed');
+await ev(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async t => { window.__copied = t; } } })`);
+await click('#notices summary'); await click('[data-act=copyNotice]'); await wait(50); ok(await ev(`window.__copied`) === 'sample raw text', 'notice details can be copied');
+await click('[data-act=dismiss]'); await push(refused); ok(await text('#notices') === '', 'a dismissed notice stays away');
+await push({ ...normal(), status: 'stale', status_label: 'Agent running, data is 6 min old' }); ok(await has('#agentStatus', '6 min old') && await has('#notices', 'out of date'), 'old data is stated'); await shot('state-stale');
+await click('.mainnav [data-view=support]');
+for (const view of ['logs', 'uninstall', 'diagnostic']) { await click(`#supportNav [data-view=${view}]`); ok(await ev(`!document.getElementById('${view}').hidden && document.querySelector('#supportNav [aria-current=page]').dataset.view === '${view}'`), `Support opens ${view}`); }
+await click('.mainnav [data-view=applications]'); await click('#cwOpen'); await click('[data-act=closeWith]'); ok(await count('#cwpanel') === 0, 'Cancel closes Connect with');
+await click('.star[data-app=win-ad]'); ok(await ev(`document.querySelector('.star[data-app=win-ad]').getAttribute('aria-pressed')`) === 'false', 'mouse click removes a favorite');
+await size(600, 500); await click('.app-row[data-app=finance]'); ok(await ev(`!document.querySelector('.app-row').getClientRects().length && document.activeElement.innerText`) === 'Finance portal', 'narrow window: details replace the list and take focus');
+await click('[data-act=backToList]'); ok(await ev(`document.activeElement.dataset.app`) === 'finance', 'Back returns to the same row'); await size(1024, 680);
+await load(normal(), 'settings'); await click('.proto[data-key=ssh] summary');
+await click('#p-openssh'); await type('C:\\ssh.exe'); ok(await has('.proto[data-key=ssh]', 'Save to check this choice'), 'an unsaved path makes no claim about the result');
+await click('.proto[data-key=ssh] [data-act=editClient]'); await pick('e-detected', '0'); ok((await ev(`document.getElementById('e-path').value`)).endsWith('putty.exe'), 'a detected program fills the form');
+await key('Escape'); ok(await count('#clientForm') === 0, 'Escape closes the client form');
+
 // The live region speaks about changes, not about every push.
 await load(normal()); const spoken = () => ev(`document.querySelector('[aria-live=polite]').textContent`);
 const quiet = await spoken(); await push(normal()); await push(normal()); ok(await spoken() === quiet, 'unchanged pushes are silent');
@@ -203,6 +223,14 @@ const clipped = () => ev(`(() => { const bad = [], w = document.documentElement.
     e.scrollIntoView({ block: 'center', inline: 'nearest' }); const r = e.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2, hit = document.elementFromPoint(x, y);
     if (r.left < -.5 || r.right > w + .5 || !hit || !e.contains(hit)) bad.push((e.innerText || e.id).slice(0, 30)); }
   return bad; })()`);
+// Text cut off by its own box, or drawn over other text.
+const collisions = () => ev(`(() => { const bad = [], items = [];
+  for (const e of document.body.querySelectorAll('*')) { if (!e.getClientRects().length || e.closest('.sr-only,pre')) continue; const s = getComputedStyle(e);
+    if (s.overflowX === 'hidden' && e !== document.body && e.scrollWidth > e.clientWidth + 1) bad.push('cut: ' + e.innerText.slice(0, 40));
+    for (const n of e.childNodes) if (n.nodeType === 3 && n.data.trim()) { const r = document.createRange(); r.selectNodeContents(n); for (const b of r.getClientRects()) items.push([b, n, e.closest('.tab,header,nav,.savebar')]); } }
+  for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) { const [a, m, p] = items[i], [b, n, o] = items[j]; if (m === n || p !== o) continue;
+    if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 2 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 4) bad.push('over: ' + m.data.slice(0, 25) + ' / ' + n.data.slice(0, 25)); }
+  return bad; })()`);
 for (const [w, h, zoom] of [[1024, 680, 1], [600, 500, 1], [1024, 680, 2]]) {
   await size(w, h, zoom);
   for (const view of ['applications', 'sessions', 'device', 'settings', 'diagnostic', 'logs', 'uninstall']) {
@@ -219,6 +247,7 @@ for (const [w, h, zoom] of [[1024, 680, 1], [600, 500, 1], [1024, 680, 2]]) {
       await openAll(); await wait(300);
       const low = await contrast(), cut = await clipped();
       ok(!low.length, `${at} ${name}: contrast and labels`, low); ok(!cut.length, `${at} ${name}: every control reachable, no sideways scroll`, cut);
+      const hits = await collisions(); ok(!hits.length, `${at} ${name}: no cut or overlapping text`, hits);
       ok(!(await ev(`document.body.innerText`)).includes('\u2014'), `${at} ${name}: no em dash`);
       if (name === 'normal' || view === 'applications') { await ev(`document.querySelectorAll('*').forEach(e => { e.scrollTop = 0; })`); await shot(`size-${w}x${h}-z${zoom}-${view}-${name}`); }
     }

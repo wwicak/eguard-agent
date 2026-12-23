@@ -408,6 +408,11 @@ function clientSummary(proto, value){
   if(r && !r.found) return auto ? 'Auto: not found' : name + ' (not found)';
   return (auto ? 'Auto: ' : '') + name;
 }
+/* Auto skips PuTTY when the account signs in with a private key. */
+function keyNote(proto, value){
+  const r = resolution(proto, 'auto');
+  return proto === 'ssh' && String(value || 'auto') === 'auto' && r && r.client === 'putty' ? 'Accounts with a private key open in OpenSSH.' : '';
+}
 function options(list, selected){ return list.map(o => '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(selected) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join(''); }
 function connectWithForm(b){
   const proto = b.protocol, creds = b.credentials || [];
@@ -454,7 +459,7 @@ function appDetail(b){
   const actions = appActions(state, b, sess), raw = state === 'failed' ? failureFor(b, pending).detail : '';
   const rows = [['Address', address(b) || 'Not set'], ['Type', typeName(b)]];
   if(sess) rows.push(['Open for', fmtDuration(sess.started_at)], ['Received', fmtBytes(sess.bytes_rx)], ['Sent', fmtBytes(sess.bytes_tx)]);
-  else if(state !== 'denied') rows.push(['Opens with', clientSummary(b.protocol, b.launcher) + (remembered && remembered.launcher ? ', remembered for this app' : '')]);
+  else if(state !== 'denied') rows.push(['Opens with', clientSummary(b.protocol, b.launcher) + (remembered && remembered.launcher ? ', remembered for this app' : '') + (keyNote(b.protocol, b.launcher) ? '. ' + keyNote(b.protocol, b.launcher) : '')]);
   if(creds.length) rows.push([creds.length === 1 ? 'Account' : 'Accounts', creds.map(credLabel).join(', ')]);
   if(b.description) rows.push(['Description', b.description]);
   const tech = [['Application ID', b.app_id], ['Last check', b.health_status || 'Not known']];
@@ -529,7 +534,7 @@ function viaText(transport){
   if(!t) return 'Not known';
   if(t === 'wireguard') return 'Secure tunnel (WireGuard)';
   if(t.startsWith('bastion-')) return 'Recorded session';
-  if(t.startsWith('pam-')) return 'Managed account (' + clientName('', {ssh:'openssh', browser:'html5'}[t.slice(4)] || t.slice(4)) + ')';
+  if(t.startsWith('pam-')) return 'Managed account';
   return transport;
 }
 function disconnectButton(x, label){
@@ -601,7 +606,7 @@ VIEWS.device = function(){
   const section = (key, html) => '<section class="panel group" data-key="' + key + '">' + html + '</section>';
   paint($('deviceinfo'), dlpAlert() + section('health', healthBlock(d)) + section('connection', connectionBlock()) +
     section('identity', '<h2>Identity</h2>' + facts(orUnknown([['Computer name', d.hostname], ['Signed-in user', d.signed_in_user], ['Operating system', d.operating_system], ['ZTNA Manager version', d.tray_version]]))) +
-    section('dlp', '<h2>Data loss prevention</h2>' + facts([['Status', dlp.status || 'disabled'], ['Last detection', fmtTime(dlp.last_detection_unix) || 'None'], ['Last rule', dlp.last_rule_id || 'None']]) + '<p class="hint">Status is local only; document content and evidence stay on the endpoint.</p>') +
+    section('dlp', '<h2>Data loss prevention</h2>' + facts([['Status', (dlp.status || 'disabled').replace(/^./, c => c.toUpperCase())], ['Last detection', fmtTime(dlp.last_detection_unix) || 'None'], ['Last rule', dlp.last_rule_id || 'None']]) + '<p class="hint">Status is local only; document content and evidence stay on the endpoint.</p>') +
     section('tech', '<details><summary>Technical details</summary>' +
       facts(orUnknown([['Agent ID', d.agent_id], ['Agent mode', d.agent_mode], ['Agent service', d.agent_service], ['Management server', d.server_address], ['Architecture', d.architecture], ['Agent program', d.agent_binary_path], ['Program changed', fmtTime(d.agent_binary_modified)], ['Agent configuration', d.agent_config_path], ['Tray process ID', d.tray_process_id]])
         .concat([['DLP scanner enabled', dlp.enabled ? 'Yes' : 'No'], ['DLP scanner loaded', dlp.scanner_loaded ? 'Yes' : 'No'], ['Largest scanned file', Number(dlp.max_file_scan_size_mb || 0) + ' MB']])) +
@@ -661,7 +666,7 @@ function protoBlock(proto){
   const custom = c.custom.map((x, i) => { const data = {proto, idx:i, launcher:'custom:' + x.id}, savedOne = (protoPrefs(proto).custom || []).some(y => y.id === x.id);
     return '<li data-key="' + esc(x.id) + '"><div class="grow"><b>' + esc(x.name) + '</b><div class="hint">' + esc(x.path) + ' ' + esc(x.args) + '</div></div>' + button('testClient', 'Test launch', {data, off:dirty || !savedOne, name:'Test launch ' + x.name}) + button('editClient', 'Edit', {data, name:'Edit ' + x.name}) + button('removeClient', 'Remove', {data, cls:'danger', name:'Remove ' + x.name}) + '</li>'; }).join('');
   const editing = ui.editing && ui.editing.proto === proto;
-  return '<div class="proto" data-key="' + proto + '"><div class="proto-head"><label for="def-' + proto + '"><b>' + label + '</b></label><select id="def-' + proto + '" data-in="defaultClient" data-proto="' + proto + '">' + options(choices, c.default) + '</select><span class="' + sum[1] + '">' + esc(sum[0]) + '</span></div>' +
+  return '<div class="proto" data-key="' + proto + '"><div class="proto-head"><label for="def-' + proto + '"><b>' + label + '</b></label><select id="def-' + proto + '" data-in="defaultClient" data-proto="' + proto + '">' + options(choices, c.default) + '</select><span class="' + sum[1] + '">' + esc(sum[0]) + '</span></div>' + (keyNote(proto, c.default) ? '<p class="hint" data-key="note">' + keyNote(proto, c.default) + '</p>' : '') +
     '<details><summary>' + (PATH_BUILTINS[proto].length ? label + ' program paths and custom clients' : label + ' custom clients') + '</summary><div class="group">' + paths +
     (custom ? '<ul class="list" data-key="custom">' + custom + '</ul>' : '') + '<div class="row" data-key="tools">' + button('testClient', 'Test launch', {data:{proto, launcher:c.default}, off:dirty, name:'Test launch ' + label}) + button('editClient', 'Add custom client', {data:{proto, idx:-1}, name:'Add custom ' + label + ' client'}) + (dirty ? '<span class="hint">Save before testing.</span>' : '') + '</div>' + (editing ? editForm() : '') + '</div></details></div>';
 }
