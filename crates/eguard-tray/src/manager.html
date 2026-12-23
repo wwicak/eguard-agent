@@ -267,8 +267,11 @@ function paint(target, html){
   const focused = target.contains(document.activeElement) ? document.activeElement : null;
   morphChildren(target, tpl.content);
   if(!focused || focused === document.activeElement) return;
-  // Moving a node blurs it; a removed one hands focus to the nearest heading.
-  const next = focused.isConnected ? focused : target.querySelector('[data-refocus]');
+  // Moving a node blurs it. A row that changed group is a new node with the same
+  // action and app; anything else hands focus to the nearest heading.
+  const {act, app} = focused.dataset;
+  const next = focused.isConnected ? focused
+    : (act && app && [...target.querySelectorAll('[data-act][data-app]')].find(x => x.dataset.act === act && x.dataset.app === app)) || target.querySelector('[data-refocus]');
   if(next) next.focus({preventScroll:true});
 }
 function keyOf(n){ return n.nodeType === 1 ? (n.getAttribute('data-key') || n.id || '') : ''; }
