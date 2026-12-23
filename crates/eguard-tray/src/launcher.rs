@@ -10,7 +10,7 @@ use std::{os::windows::process::CommandExt, process::Stdio};
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-use agent_api::{agent_api_base_url, is_agent_auth_error, CredentialStore};
+use agent_api::{agent_api_base_url, is_agent_auth_error, CredentialStore, SharedSettings};
 use anyhow::{anyhow, Context, Result};
 use pam::{
     launch_ssh_request, ApprovalStatusEnvelope, BastionSessionRecord, BastionSessionRequest,
@@ -1165,6 +1165,14 @@ fn resolve_server_base_url() -> Option<String> {
         read_key_value_config_line(r"C:\ProgramData\eGuard\bootstrap.conf", "address")
     {
         return Some(agent_api_base_url(&value));
+    }
+    // The tray runs as the signed-in user, who cannot read agent.conf.
+    let shared = SharedSettings::load();
+    if let Some(value) = shared
+        .get("ztna", "controller_base_url")
+        .or_else(|| shared.get("agent", "server_addr"))
+    {
+        return Some(agent_api_base_url(value));
     }
     if let Some(value) = read_agent_conf_string("controller_base_url") {
         return Some(agent_api_base_url(&value));
@@ -2449,6 +2457,26 @@ mod tests {
                 std::env::set_var("EGUARD_SERVER_ADDR", configured);
                 assert_eq!(super::resolve_server_base_url().as_deref(), Some(expected));
             }
+        });
+    }
+
+    #[test]
+    fn server_base_url_comes_from_the_settings_the_service_shares() {
+        with_tray_dir(|_| {
+            std::env::remove_var("EGUARD_SERVER_ADDR");
+            let mut shared = agent_api::SharedSettings::default();
+            shared.set("agent", "server_addr", "10.0.0.6:50052");
+            shared.publish().unwrap();
+            assert_eq!(
+                super::resolve_server_base_url().as_deref(),
+                Some("http://10.0.0.6:50053")
+            );
+            shared.set("ztna", "controller_base_url", "http://10.0.0.5:50053");
+            shared.publish().unwrap();
+            assert_eq!(
+                super::resolve_server_base_url().as_deref(),
+                Some("http://10.0.0.5:50053")
+            );
         });
     }
 

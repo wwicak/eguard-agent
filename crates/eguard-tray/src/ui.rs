@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_api::SharedSettings;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tao::event::{Event, StartCause, WindowEvent};
@@ -454,9 +455,8 @@ fn start_connection_test() {
 fn run_connection_test() -> ConnectionTest {
     let started = Instant::now();
     let mut details = Vec::new();
-    let config_path = Path::new(AGENT_CONFIG_PATH);
 
-    let controller_ok = match read_agent_config_value(config_path, "agent", "server_addr")
+    let controller_ok = match read_agent_setting("agent", "server_addr")
         .as_deref()
         .and_then(parse_server_endpoint)
     {
@@ -482,7 +482,7 @@ fn run_connection_test() -> ConnectionTest {
             details.push(check_row(
                 "Controller",
                 false,
-                "server_addr is not configured in agent.conf".into(),
+                "The agent has not shared its server address".into(),
             ));
             false
         }
@@ -1275,7 +1275,8 @@ fn load_device_info() -> DeviceInfo {
     let agent_service = windows_service_state("eGuardAgent");
     let heartbeat_age = file_age_seconds(&tray_heartbeat_path().ok());
     let session_age = file_age_seconds(&session_state_path().ok());
-    let ztna_enabled = read_agent_config_value(config_path, "ztna", "enabled").unwrap_or_default();
+    let settings_present = SharedSettings::path().exists() || config_path.exists();
+    let ztna_enabled = read_agent_setting("ztna", "enabled").unwrap_or_default();
     let mut posture_checks = vec![
         posture_check("Agent service", agent_service == "RUNNING", &agent_service),
         posture_check(
@@ -1287,8 +1288,8 @@ fn load_device_info() -> DeviceInfo {
         ),
         posture_check(
             "Agent configuration",
-            config_path.exists(),
-            if config_path.exists() {
+            settings_present,
+            if settings_present {
                 "Configuration present"
             } else {
                 "Configuration missing"
@@ -1319,9 +1320,9 @@ fn load_device_info() -> DeviceInfo {
     .to_string();
     let policy = |name: &str, section: &str, key: &str| DevicePolicySetting {
         name: name.to_string(),
-        value: read_agent_config_value(config_path, section, key)
+        value: read_agent_setting(section, key)
             .unwrap_or_else(|| "Not configured".to_string()),
-        source: "Local applied agent.conf".to_string(),
+        source: "Applied by the agent".to_string(),
     };
     let applied_policy = vec![
         policy("Agent mode", "agent", "mode"),
@@ -1362,9 +1363,9 @@ fn load_device_info() -> DeviceInfo {
         signed_in_user: std::env::var("USERNAME").unwrap_or_else(|_| "Unknown".to_string()),
         operating_system: windows_version(),
         architecture: std::env::consts::ARCH.to_string(),
-        agent_id: read_agent_config_value(config_path, "agent", "id").unwrap_or_default(),
-        agent_mode: read_agent_config_value(config_path, "agent", "mode").unwrap_or_default(),
-        server_address: read_agent_config_value(config_path, "agent", "server_addr")
+        agent_id: read_agent_setting("agent", "id").unwrap_or_default(),
+        agent_mode: read_agent_setting("agent", "mode").unwrap_or_default(),
+        server_address: read_agent_setting("agent", "server_addr")
             .unwrap_or_default(),
         agent_service,
         agent_config_path: config_path.display().to_string(),
@@ -1392,6 +1393,15 @@ fn file_age_seconds(path: &Option<std::path::PathBuf>) -> Option<u64> {
         .and_then(|metadata| metadata.modified().ok())
         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
         .map(|age| age.as_secs())
+}
+
+/// The signed-in user cannot read agent.conf, so the settings the service
+/// shares come first; the file covers an elevated tray with an older agent.
+fn read_agent_setting(section: &str, key: &str) -> Option<String> {
+    SharedSettings::load()
+        .get(section, key)
+        .map(str::to_string)
+        .or_else(|| read_agent_config_value(Path::new(AGENT_CONFIG_PATH), section, key))
 }
 
 fn read_agent_config_value(path: &Path, section: &str, key: &str) -> Option<String> {

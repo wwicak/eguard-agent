@@ -97,23 +97,25 @@ impl CredentialStore {
     /// Atomically replaces the credentials. The file is readable, but not
     /// writable, by standard users from the moment it is created.
     pub fn save(&self, credentials: &AgentCredentials) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        }
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let tmp = self
-            .path
-            .with_extension(format!("{}-{nonce}.tmp", std::process::id()));
-        let raw = serde_json::to_vec(credentials)?;
-        let written = write_new(&tmp, &raw).and_then(|()| fs::rename(&tmp, &self.path));
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        written.with_context(|| format!("write {}", self.path.display()))
+        replace_user_readable(&self.path, &serde_json::to_vec(credentials)?)
     }
+}
+
+/// Atomically replaces a file that standard users may read but not write.
+pub(crate) fn replace_user_readable(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+    let written = write_new(&tmp, data).and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("write {}", path.display()))
 }
 
 fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -181,7 +183,7 @@ fn create_user_readable(path: &Path) -> io::Result<File> {
     }
 }
 
-fn shared_dir() -> PathBuf {
+pub(crate) fn shared_dir() -> PathBuf {
     if let Some(dir) = std::env::var("EGUARD_TRAY_DATA_DIR")
         .ok()
         .map(|raw| raw.trim().to_string())

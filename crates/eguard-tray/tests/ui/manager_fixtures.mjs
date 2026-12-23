@@ -52,7 +52,7 @@ export function normal() {
       agent_binary_modified: String(now - 86400), agent_config_path: 'C:\\ProgramData\\eGuard\\agent.conf', tray_version: '0.0.0-sample', tray_process_id: '4242',
       posture_summary: '',
       posture_checks: [{ name: 'Agent service', status: 'pass', detail: 'RUNNING' }, { name: 'Agent configuration', status: 'pass', detail: 'Configuration present' }],
-      applied_policy: [{ name: 'ZTNA enabled', value: 'true', source: 'Local applied agent.conf' }],
+      applied_policy: [{ name: 'ZTNA enabled', value: 'true', source: 'Applied by the agent' }],
     },
   };
 }

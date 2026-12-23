@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use agent_api::SharedSettings;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use grpc_client::{BookmarkCredential, ZtnaBookmarkListEnvelope};
@@ -192,6 +193,9 @@ impl AgentRuntime {
     }
 
     pub(super) async fn sync_tray_state(&mut self, now_unix: i64) -> Result<()> {
+        if let Err(err) = self.shared_tray_settings().publish() {
+            warn!(error = %format!("{err:#}"), "failed to share agent settings with the tray");
+        }
         self.apply_tray_commands().await?;
         self.write_tray_dlp_state()?;
         // Avoid control-plane I/O on every agent tick when ZTNA is disabled.
@@ -390,6 +394,57 @@ impl AgentRuntime {
     pub(super) async fn write_tray_session_state(&self, now_unix: i64) -> Result<()> {
         let sessions = self.collect_tray_sessions(now_unix).await;
         write_json(&session_state_path()?, &SessionState { sessions })
+    }
+
+    /// Only values the signed-in user may see; `agent.conf` itself stays
+    /// readable by administrators only.
+    fn shared_tray_settings(&self) -> SharedSettings {
+        let cfg = &self.config;
+        let mut shared = SharedSettings::default();
+        shared.set("agent", "id", &cfg.agent_id);
+        shared.set("agent", "mode", super::runtime_mode_label(&cfg.mode));
+        shared.set("agent", "server_addr", &cfg.server_addr);
+        shared.set("inventory", "ownership", &cfg.device_ownership);
+        shared.set("ztna", "enabled", cfg.ztna_enabled);
+        shared.set("ztna", "controller_base_url", &cfg.ztna_controller_base_url);
+        shared.set("ztna", "idle_timeout_secs", cfg.ztna_idle_timeout_secs);
+        shared.set(
+            "control_plane",
+            "policy_refresh_interval_secs",
+            cfg.policy_refresh_interval_secs,
+        );
+        shared.set(
+            "compliance",
+            "check_interval_secs",
+            cfg.compliance_check_interval_secs,
+        );
+        shared.set(
+            "compliance",
+            "auto_remediate",
+            cfg.compliance_auto_remediate,
+        );
+        shared.set(
+            "response",
+            "autonomous_response",
+            cfg.response.autonomous_response,
+        );
+        shared.set(
+            "self_protection",
+            "prevent_uninstall",
+            cfg.self_protection_prevent_uninstall,
+        );
+        shared.set("detection", "scan_on_create", cfg.detection_scan_on_create);
+        shared.set(
+            "detection",
+            "memory_scan_enabled",
+            cfg.detection_memory_scan_enabled,
+        );
+        shared.set(
+            "detection",
+            "kernel_integrity_enabled",
+            cfg.detection_kernel_integrity_enabled,
+        );
+        shared
     }
 
     fn write_tray_dlp_state(&self) -> Result<()> {
@@ -988,6 +1043,7 @@ fn bookmark_state_from_envelope(payload: &ZtnaBookmarkListEnvelope) -> BookmarkS
 
 #[cfg(test)]
 mod tests {
+    use agent_api::SharedSettings;
     use std::fs;
 
     use super::{
@@ -1322,6 +1378,28 @@ mod tests {
             .await
             .expect("controller sessions");
         assert_eq!(sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_tray_state_shares_settings_without_secrets() {
+        let _guard = shared_env_var_lock().lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::env::set_var("EGUARD_TRAY_DATA_DIR", dir.path());
+
+        let mut cfg = AgentConfig::default();
+        cfg.server_addr = "10.0.0.5:50053".to_string();
+        cfg.enrollment_token = Some("enroll-secret".to_string());
+        let mut runtime = AgentRuntime::new(cfg).expect("runtime");
+        runtime
+            .sync_tray_state(1_700_000_100)
+            .await
+            .expect("sync tray state");
+
+        let shared = SharedSettings::load();
+        assert_eq!(shared.get("agent", "server_addr"), Some("10.0.0.5:50053"));
+        assert_eq!(shared.get("ztna", "enabled"), Some("false"));
+        let raw = fs::read_to_string(SharedSettings::path()).expect("shared settings");
+        assert!(!raw.contains("enroll-secret") && !raw.contains("token"));
     }
 
     #[tokio::test]
