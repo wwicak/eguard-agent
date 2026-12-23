@@ -10,7 +10,7 @@ Branch `ui/manager-antislop`. Not pushed.
 |---|---|
 | `node crates/eguard-tray/tests/ui/manager_audit.mjs <shots dir>` | 431 passed, 0 failed |
 | `manager_smoke.cjs` (jsdom) | 23 passed, 0 failed |
-| `cargo test -p eguard-tray -p pam` | 86 and 11 passed, 0 failed |
+| `cargo test -p eguard-tray -p pam` | 87 and 11 passed, 0 failed |
 | `cargo check --target x86_64-pc-windows-gnu -p eguard-tray` (`zig cc` wrapper) | finishes; it compiles `ui.rs` but does not run it |
 | Preview at 390x844 over `file://` | 15 passed, 0 failed |
 
@@ -63,7 +63,7 @@ The gate is therefore **not fully clean** until the visual review is done.
 
 ## Open items
 
-1. Visual review of the screenshots or the preview.
+1. The owner approved the preview on 2026-12-23.
 2. A run in WebView2 on Windows, including Narrator and 200% scaling.
-3. The tray menu and tooltip in `tray.rs` still say "Not connected" when idle. They are outside this window and were not changed.
+3. The tray menu and tooltip now show the number of open applications instead of "Not connected" or "Connected".
 4. `cargo fmt --check` fails in `launcher.rs`, `main.rs`, `state.rs`, `toast.rs` and `tray.rs`. The `launcher.rs` line 69 case predates this branch; the others were not traced. None were reformatted here.

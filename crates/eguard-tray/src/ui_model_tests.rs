@@ -93,6 +93,13 @@ fn ui_app_serializes_flat_for_existing_js() {
 }
 
 #[test]
+fn tray_counts_open_applications_without_claiming_a_connection() {
+    assert_eq!(open_applications_label(0), "No applications open");
+    assert_eq!(open_applications_label(1), "1 application open");
+    assert_eq!(open_applications_label(3), "3 applications open");
+}
+
+#[test]
 fn server_sessions_are_marked_whatever_the_local_client_is() {
     let mut app = bookmark("a", "rdp", "h");
     app.launch_uri =

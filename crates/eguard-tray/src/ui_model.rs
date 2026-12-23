@@ -603,6 +603,15 @@ fn explain_launch_error(message: &str) -> (&'static str, &'static str, bool) {
     ("The application did not open.", ASK_ADMIN_DETAILS, false)
 }
 
+/// Session count for the tray menu and tooltip, in the words the window uses.
+pub fn open_applications_label(count: usize) -> String {
+    match count {
+        0 => "No applications open".to_string(),
+        1 => "1 application open".to_string(),
+        _ => format!("{count} applications open"),
+    }
+}
+
 /// What the window may claim about the agent: its Windows service state and the
 /// age of the state it writes. There is no server-connection signal here.
 pub fn agent_status(service: &str, session_age_seconds: Option<u64>) -> (&'static str, String) {
