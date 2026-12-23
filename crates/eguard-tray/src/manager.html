@@ -86,6 +86,7 @@ main{flex:1;min-height:0;display:flex;flex-direction:column}
 .app-list li:has([aria-current]){background:var(--tint);box-shadow:inset 3px 0 var(--primary)}
 .app-row{display:grid;flex:1;min-width:0;gap:1px 8px;grid-template-columns:minmax(0,1fr) auto;padding:7px 4px 7px 14px;border:0;border-radius:6px;background:none;text-align:left}
 .app-row b{font-weight:600;overflow-wrap:anywhere}
+.app-row .badge{align-self:start}
 .app-row .addr{grid-column:1/-1;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .app-list button:focus-visible{outline-offset:-2px}
 .star{width:36px;flex:none;padding:0;border:0;background:none;color:var(--muted);font-size:18px}
@@ -353,7 +354,7 @@ function appMatches(b){
   const q = ui.search.trim().toLowerCase();
   return !q || [b.name, b.app_id, b.target_host].some(v => String(v || '').toLowerCase().includes(q));
 }
-function groupOf(b){ return b.favorite ? 'Favorites' : (b.last_launched_at_unix ? 'Recent' : 'All applications'); }
+function groupOf(b){ return b.favorite ? 'Favorites' : (b.last_launched_at_unix ? 'Recent' : 'Other applications'); }
 function appRow(b, selected){
   const on = b.app_id === selected;
   return '<li data-key="' + esc(b.app_id) + '"><button type="button" class="app-row" data-act="selectApp" data-app="' + esc(b.app_id) + '"' + (on ? ' aria-current="true"' : '') + '>' +
@@ -381,9 +382,9 @@ VIEWS.applications = function(){
     return;
   }
   const app = list.find(b => b.app_id === ui.selected) || list[0];
-  paint($('apps'), ['Favorites', 'Recent', 'All applications'].map(g => {
-    const rows = list.filter(b => groupOf(b) === g);
-    return rows.length ? '<h2 data-key="h-' + g + '">' + g + '</h2><ul class="app-list" data-key="l-' + g + '" aria-label="' + g + '">' + rows.map(b => appRow(b, app.app_id)).join('') + '</ul>' : '';
+  paint($('apps'), ['Favorites', 'Recent', 'Other applications'].map(g => {
+    const rows = list.filter(b => groupOf(b) === g), title = g.startsWith('Other') && rows.length === list.length ? 'All applications' : g;
+    return rows.length ? '<h2 data-key="h-' + g + '">' + title + '</h2><ul class="app-list" data-key="l-' + g + '" aria-label="' + title + '">' + rows.map(b => appRow(b, app.app_id)).join('') + '</ul>' : '';
   }).join(''));
   paint($('appdetail'), appDetail(app));
 };
@@ -422,7 +423,8 @@ function connectWithForm(b){
   const accounts = (creds.length ? creds.map(c => [String(c.id), credLabel(c) + (c.username && c.label ? ' (' + c.username + ')' : '') + (c.id === b.default_credential_id ? ', default' : '')]) : [['', 'Default account']])
     .concat([['0', 'Manual: type the sign-in yourself']]);
   return '<div class="with-form" id="cwpanel" role="group" aria-label="Connect with">' +
-    '<div class="field"><label for="cwLauncher">Client</label><select id="cwLauncher" data-in="cwLauncher">' + options(clients, ui.cw.launcher) + '</select></div>' +
+    (b.server_session ? '<p class="muted">Opens in your web browser through the eGuard server.</p>' :
+      '<div class="field"><label for="cwLauncher">Client</label><select id="cwLauncher" data-in="cwLauncher">' + options(clients, ui.cw.launcher) + '</select></div>') +
     '<div class="field"><label for="cwCred">Account</label><select id="cwCred" data-in="cwCred">' + options(accounts, ui.cw.credential) + '</select></div>' +
     '<label class="check"><input type="checkbox" id="cwRemember" data-in="cwRemember"' + (ui.cw.remember ? ' checked' : '') + '> Remember for this app</label>' +
     '<div class="row">' + button('connectWith', 'Connect', {cls:'primary', data:{app:b.app_id}}) + button('closeWith', 'Cancel') + '</div></div>';
@@ -459,10 +461,10 @@ function appDetail(b){
   const actions = appActions(state, b, sess), raw = state === 'failed' ? failureFor(b, pending).detail : '';
   const rows = [['Address', address(b) || 'Not set'], ['Type', typeName(b)]];
   if(sess) rows.push(['Open for', fmtDuration(sess.started_at)], ['Received', fmtBytes(sess.bytes_rx)], ['Sent', fmtBytes(sess.bytes_tx)]);
-  else if(state !== 'denied') rows.push(['Opens with', clientSummary(b.protocol, b.launcher) + (remembered && remembered.launcher ? ', remembered for this app' : '') + (keyNote(b.protocol, b.launcher) ? '. ' + keyNote(b.protocol, b.launcher) : '')]);
+  else if(state !== 'denied') rows.push(['Opens with', b.server_session ? 'Web browser, through the eGuard server' : clientSummary(b.protocol, b.launcher) + (remembered && remembered.launcher ? ', remembered for this app' : '') + (keyNote(b.protocol, b.launcher) ? '. ' + keyNote(b.protocol, b.launcher) : '')]);
   if(creds.length) rows.push([creds.length === 1 ? 'Account' : 'Accounts', creds.map(credLabel).join(', ')]);
   if(b.description) rows.push(['Description', b.description]);
-  const tech = [['Application ID', b.app_id], ['Last check', b.health_status || 'Not known']];
+  const tech = [['Application ID', b.app_id], ['Last availability check', {up:'Answered', down:'No answer'}[String(b.health_status || '').toLowerCase()] || 'Not known']];
   if(sess) tech.push(['Session ID', sess.session_id], ['Session status', sess.status]);
   if(pending) tech.push(['Request status', pending.status]);
   return '<button type="button" class="back" data-key="back" data-act="backToList">Back to applications</button>' +
@@ -486,8 +488,8 @@ ACTIONS.openWith = el => {
   if(ui.cwOpen === id){ closeWith(); return; }
   const remembered = ((S.preferences || {}).per_app || {})[id] || {};
   const cred = remembered.credential_id ?? b.default_credential_id ?? ((b.credentials || [])[0] || {}).id;
-  ui.cw = {launcher:remembered.launcher || 'default', credential:cred == null ? '' : String(cred), remember:false};
-  ui.cwOpen = id; render(); $('cwLauncher').focus();
+  ui.cw = {launcher:(!b.server_session && remembered.launcher) || 'default', credential:cred == null ? '' : String(cred), remember:false};
+  ui.cwOpen = id; render(); ($('cwLauncher') || $('cwCred')).focus();
 };
 ACTIONS.closeWith = closeWith;
 ACTIONS.connectWith = el => {
@@ -581,8 +583,8 @@ function healthBlock(d){
   const checks = d.posture_checks || [], bad = checks.filter(c => c.status !== 'pass');
   if(!checks.length) return '<h2>Health checks have not run</h2><p>Select Refresh to read them again.</p>';
   if(!bad.length) return '<h2 class="good">All ' + checks.length + ' health checks passed</h2>';
-  return '<h2 class="attention">' + bad.length + ' of ' + checks.length + ' health checks need attention</h2><ul class="checks">' +
-    bad.map(c => '<li data-key="' + esc(c.name) + '"><b>' + esc(c.name) + '</b><span>' + esc(c.detail) + '<span class="hint">' + esc(CHECK_HELP[c.name] || 'Tell your administrator.') + '</span></span></li>').join('') + '</ul>';
+  return '<h2 class="attention">' + bad.length + ' of ' + checks.length + ' health checks ' + (bad.length === 1 ? 'needs' : 'need') + ' attention</h2><ul class="checks">' +
+    bad.map(c => '<li data-key="' + esc(c.name) + '"><b>' + esc(c.name) + '</b><span>' + esc(/^[A-Z_]+$/.test(c.detail) ? c.detail[0] + c.detail.slice(1).toLowerCase().replace(/_/g, ' ') : c.detail) + '<span class="hint">' + esc(CHECK_HELP[c.name] || 'Tell your administrator.') + '</span></span></li>').join('') + '</ul>';
 }
 function dlpAlert(){
   const d = S.dlp || {};
@@ -637,7 +639,10 @@ function draftClients(proto){
 }
 function detectedPath(proto, id){
   const d = (S.detected_clients || []).filter(x => x.proto === proto), hit = d.find(x => x.id === id) || (proto === 'vnc' ? d[0] : null);
-  return hit ? hit.path : '';
+  if(hit) return hit.path;
+  // Launches also search PATH, so a client can be usable without being in the detected list.
+  const o = (protoPrefs(proto).paths || {})[id] ? null : resolution(proto, id);
+  return o && o.found && o.path ? o.path : '';
 }
 function setPath(proto, id, value){ const p = draftClients(proto).paths; if(String(value || '').trim()) p[id] = value; else delete p[id]; }
 function applyBrowseResult(){

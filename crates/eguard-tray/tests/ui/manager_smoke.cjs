@@ -51,7 +51,7 @@ const ext = clone(saved); ext.preferences.general.log_level = 'debug'; push(ext)
 // Applications
 click('.mainnav [data-view=applications]'); push(state);
 const groups = [...d.querySelectorAll('#apps h2')].map(x => x.textContent).join();
-ok(groups === 'Favorites,Recent,All applications', 'groups ' + groups);
+ok(groups === 'Favorites,Recent,Other applications', 'groups ' + groups);
 enter('#appSearch', 'a.corp', 'input'); ok(d.querySelectorAll('.app-row').length === 1, 'search host');
 enter('#appSearch', '', 'input'); click('[data-chip=web]'); ok(d.querySelectorAll('.app-row').length === 1, 'chip web'); click('[data-chip=all]');
 click('.star[data-app=c]'); ok(last().type === 'set_favorite' && last().favorite === true, 'favorite ipc'); push(state);

@@ -63,6 +63,8 @@ pub struct UiApp {
     pub denied: bool,
     /// Effective launcher (`auto`, built-in id or `custom:<id>`) from preferences.
     pub launcher: String,
+    /// The server opens this app in the browser, so local client choices do not apply.
+    pub server_session: bool,
 }
 
 /// Manual credential entry in "Connect with…" (no PAM credential injection).
@@ -161,6 +163,7 @@ pub fn build_ui_apps(
                 policy_decision,
                 policy_reason: extra.and_then(|e| e.policy_reason.clone()),
                 launcher,
+                server_session: crate::launcher::bookmark_uses_bastion(&bookmark),
                 bookmark,
             }
         })

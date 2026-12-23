@@ -126,7 +126,14 @@ await clickSends('#deviceinfo [data-act=exportLogs]', { type: 'export_logs' });
 ok(await ev(`(t => t.indexOf('health checks') < t.indexOf('Identity') && !t.includes('sample-agent'))(deviceinfo.innerText)`), 'health first, identity after, technical details closed');
 await push({ ...dev, last_action: { kind: 'export_logs', ok: false, message: 'Export failed: disk full', at_unix: Math.floor(Date.now() / 1000) }, connection_test: { running: false, controller_ok: true, gateway_ok: false, dns_ok: null, details: [{ name: 'Gateway', ok: false, detail: 'timed out' }], finished_at_unix: 1700000000, duration_ms: 50 } });
 ok(await has('#deviceinfo', 'Failed') && await has('#deviceinfo', 'timed out') && await has('#deviceinfo', 'Not known') && await has('#deviceinfo', 'disk full'), 'test results and export failure are shown'); await shot('device-test-result');
-await load(STATES.stopped(), 'device'); ok(await has('#deviceinfo', '1 of 2 health checks need attention') && await has('#deviceinfo', 'Restart this computer'), 'failed health check says what to do'); await shot('device-attention');
+await load(STATES.stopped(), 'device'); ok(await has('#deviceinfo', '1 of 2 health checks needs attention') && await has('#deviceinfo', 'Restart this computer'), 'failed health check says what to do'); await shot('device-attention');
+
+const viaServer = normal(); viaServer.bookmarks[0].server_session = true;
+await load(viaServer);
+ok(await has('#appdetail', 'Web browser, through the eGuard server') && !(await has('#appdetail', 'Remote Desktop')), 'a server session is not described as a local client');
+await click('[data-act=openWith]'); ok(await ev(`document.activeElement.id === 'cwCred' && !document.getElementById('cwLauncher')`), 'a server session offers accounts, not clients'); await shot('server-session');
+await clickSends('[data-act=connectWith]', { type: 'connect_with', app_id: 'win-ad', launcher: 'default' });
+ok(await ev(`[...document.querySelectorAll('.app-row .badge')].every(b => b.offsetHeight < 26)`), 'badges keep their height beside a wrapped name');
 
 await load(normal(), 'settings'); await shot('settings');
 ok(await has('.proto[data-key=ssh]', 'Opens with PuTTY') && await has('.proto[data-key=vnc]', 'Not found'), 'summary shows what Auto resolves to');

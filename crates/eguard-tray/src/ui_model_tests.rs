@@ -89,6 +89,18 @@ fn ui_app_serializes_flat_for_existing_js() {
     assert_eq!(json["target_host"], "h");
     assert_eq!(json["launcher"], "auto");
     assert_eq!(json["denied"], false);
+    assert_eq!(json["server_session"], false);
+}
+
+#[test]
+fn server_sessions_are_marked_whatever_the_local_client_is() {
+    let mut app = bookmark("a", "rdp", "h");
+    app.launch_uri =
+        "eguard-ztna://launch?app_id=a&type=rdp&target=h&launcher=bastion_rdp".to_string();
+    let mut prefs = TrayPreferences::default();
+    remember_app_choice(&mut prefs, "a", "mstsc", None);
+    let apps = build_ui_apps(vec![app], &[], &prefs, |_| None);
+    assert!(apps[0].server_session);
 }
 
 #[test]

@@ -8,9 +8,9 @@ Branch `ui/manager-antislop`. Not pushed.
 
 | Check | Result |
 |---|---|
-| `node crates/eguard-tray/tests/ui/manager_audit.mjs <shots dir>` | 427 passed, 0 failed |
+| `node crates/eguard-tray/tests/ui/manager_audit.mjs <shots dir>` | 431 passed, 0 failed |
 | `manager_smoke.cjs` (jsdom) | 23 passed, 0 failed |
-| `cargo test -p eguard-tray -p pam` | 85 and 11 passed, 0 failed |
+| `cargo test -p eguard-tray -p pam` | 86 and 11 passed, 0 failed |
 | `cargo check --target x86_64-pc-windows-gnu -p eguard-tray` (`zig cc` wrapper) | finishes; it compiles `ui.rs` but does not run it |
 | Preview at 390x844 over `file://` | 15 passed, 0 failed |
 
