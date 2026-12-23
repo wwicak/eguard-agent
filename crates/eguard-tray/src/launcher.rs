@@ -596,6 +596,37 @@ fn launch_custom(request: &LaunchRequest, client: &CustomClient) -> Result<()> {
     recorded
 }
 
+/// Clients a launch would find right now, for the Settings summary. Uses the
+/// same lookups as the launch functions, not the wider `detect_installed_clients`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn find_launch_clients() -> crate::ui_model::LaunchClients {
+    crate::ui_model::LaunchClients {
+        putty: pam::launch::find_putty(),
+        openssh: pam::launch::find_openssh(),
+        mstsc: find_in_path(&["mstsc.exe"]).or_else(|| {
+            let path = system_mstsc_path();
+            path.is_file().then(|| path.to_string_lossy().into_owned())
+        }),
+        vncviewer: find_vnc_viewer(),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn custom_client_exists(path: &str) -> bool {
+    resolve_custom_executable(path).is_ok()
+}
+
+fn system_mstsc_path() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32/mstsc.exe")
+}
+
+fn find_vnc_viewer() -> Option<String> {
+    find_in_path(&["vncviewer.exe", "tvnviewer.exe"])
+}
+
 fn resolve_custom_executable(path: &str) -> Result<std::path::PathBuf> {
     let candidate = std::path::PathBuf::from(path);
     let executable = if candidate.is_file() {
@@ -1359,10 +1390,7 @@ fn launch_rdp(request: &LaunchRequest) -> Result<()> {
         .clone()
         .or_else(|| find_in_path(&["mstsc.exe"]))
         .or_else(|| {
-            let path = std::env::var_os("SystemRoot")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-                .join("System32/mstsc.exe");
+            let path = system_mstsc_path();
             if !forced || path.is_file() { Some(path.to_string_lossy().into_owned()) } else { None }
         })
         .ok_or_else(|| anyhow!("Remote Desktop (mstsc.exe) is not available. Install it or change Settings > Clients > RDP."))?;
@@ -1424,7 +1452,7 @@ fn launch_rdp(request: &LaunchRequest) -> Result<()> {
 
 fn launch_vnc(request: &LaunchRequest) -> Result<()> {
     let viewer = configured_builtin_executable("vnc", "vncviewer", "VNC Viewer")?
-        .or_else(|| find_in_path(&["vncviewer.exe", "tvnviewer.exe"]))
+        .or_else(find_vnc_viewer)
         .ok_or_else(|| {
             anyhow!("No VNC viewer found (`vncviewer.exe`/`tvnviewer.exe`). Install one or set its path in Settings > Clients > VNC.")
         })?;

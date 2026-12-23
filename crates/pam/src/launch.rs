@@ -363,16 +363,22 @@ fn resolve_putty_executable(client_path: Option<&str>) -> Result<String> {
     })
 }
 
+/// OpenSSH as an SSH launch without a configured path would find it.
+pub fn find_openssh() -> Option<String> {
+    find_in_path(&["ssh.exe"])
+}
+
 fn resolve_openssh_executable(client_path: Option<&str>) -> Result<String> {
     if let Some(path) = configured_executable(client_path, "OpenSSH")? {
         return Ok(path);
     }
-    find_in_path(&["ssh.exe"]).ok_or_else(|| {
+    find_openssh().ok_or_else(|| {
         anyhow!("OpenSSH client `ssh.exe` not found in PATH. Install OpenSSH or change Settings > Clients > SSH.")
     })
 }
 
-fn find_putty() -> Option<String> {
+/// PuTTY as an SSH launch without a configured path would find it.
+pub fn find_putty() -> Option<String> {
     find_in_path(&["putty.exe"]).or_else(|| {
         let mut candidates: Vec<PathBuf> = [
             ("ProgramFiles", r"PuTTY\putty.exe"),

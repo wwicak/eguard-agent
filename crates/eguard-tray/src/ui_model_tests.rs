@@ -286,3 +286,133 @@ fn dns_targets_skip_ips_and_duplicates() {
     ];
     assert_eq!(dns_targets(&bms, 2), ["srv.corp", "db.corp"]);
 }
+
+#[test]
+fn launch_errors_become_plain_sentences_and_keep_the_raw_text() {
+    // (real error text, expected title fragment, fix is in Settings)
+    let cases = [
+        ("This device is not registered for ZTNA access yet. Reinstall eGuard with a new installer from the admin portal.", "not registered", false),
+        ("The server did not accept this device's ZTNA registration. Reinstall eGuard with a new installer from the admin portal.", "no longer accepts", false),
+        ("pam checkout denied: outside_hours", "not allowed", false),
+        ("Request denied", "not approved", false),
+        ("Request expired", "expired", false),
+        ("Request revoked", "ended without access", false),
+        ("PuTTY cannot use the supplied PEM private key. Choose OpenSSH in Settings > Clients > SSH.", "cannot use the key", true),
+        ("PuTTY client `putty.exe` not found. Install PuTTY or change Settings > Clients > SSH.", "PuTTY is not installed", true),
+        ("OpenSSH client `ssh.exe` not found in PATH. Install OpenSSH or change Settings > Clients > SSH.", "OpenSSH is not installed", true),
+        ("Remote Desktop (mstsc.exe) is not available. Install it or change Settings > Clients > RDP.", "Remote Desktop was not found", true),
+        ("No VNC viewer found (`vncviewer.exe`/`tvnviewer.exe`). Install one or set its path in Settings > Clients > VNC.", "No VNC viewer", true),
+        ("PuTTY not found at `C:\\x.exe`. Fix the path in Settings > Clients > SSH.", "was not found", true),
+        ("Custom client executable not found. Check its path in Settings > Clients.", "was not found", true),
+        ("launch rdp client: Access is denied. (os error 5)", "did not start", true),
+        ("open browser for https://a.corp: ShellExecuteW=2", "browser did not open", false),
+        ("browser terminal requires credential_id", "needs a saved account", false),
+        ("resolve server base url for bastion session", "which eGuard server", false),
+        ("RDP bastion broker is not available for this session (check that a PAM credential is linked to the application)", "could not prepare", false),
+        ("browser terminal session request failed: status=503 Service Unavailable", "had a problem", false),
+        ("browser terminal session request failed: status=403 Forbidden", "refused", false),
+        ("send ztna request_tunnel: error sending request", "could not reach", false),
+        ("decode browser terminal session response: expected value", "cannot read", false),
+        ("unsupported launch target `ftp`", "cannot open", false),
+    ];
+    for (raw, title, settings) in cases {
+        let failure = describe_launch_failure("app", raw);
+        assert!(failure.title.contains(title), "{raw} -> {}", failure.title);
+        assert_eq!(failure.open_settings, settings, "{raw}");
+        assert_eq!(failure.detail, raw);
+        assert!(!failure.next_step.is_empty());
+    }
+}
+
+#[test]
+fn unknown_launch_error_gets_no_invented_cause() {
+    let failure = describe_launch_failure("app", "something new");
+    assert_eq!(failure.title, "The application did not open.");
+    assert!(failure.next_step.contains("technical details"));
+    assert!(!failure.open_settings);
+}
+
+#[test]
+fn agent_status_never_claims_a_server_connection() {
+    assert_eq!(agent_status("RUNNING", Some(3)).1, "Agent running");
+    assert_eq!(agent_status("RUNNING", None).0, "running");
+    assert_eq!(
+        agent_status("RUNNING", Some(480)),
+        ("stale", "Agent running, data is 8 min old".to_string())
+    );
+    assert_eq!(agent_status("STOPPED", Some(3)).0, "stopped");
+    assert_eq!(agent_status("START_PENDING", None).0, "starting");
+    assert_eq!(agent_status("Unknown", None).0, "unknown");
+    for service in ["RUNNING", "STOPPED", "START_PENDING", "Unknown"] {
+        let label = agent_status(service, Some(900)).1.to_ascii_lowercase();
+        assert!(!label.contains("connected") && !label.contains("server"));
+    }
+}
+
+fn option<'a>(all: &'a [ProtocolResolution], proto: &str, launcher: &str) -> &'a ClientResolution {
+    all.iter()
+        .find(|p| p.proto == proto)
+        .and_then(|p| p.options.iter().find(|o| o.launcher == launcher))
+        .unwrap()
+}
+
+#[test]
+fn auto_client_follows_the_launch_order() {
+    let prefs = TrayPreferences::default();
+    let mut installed = LaunchClients {
+        putty: Some("C:\\putty.exe".into()),
+        openssh: Some("C:\\ssh.exe".into()),
+        ..Default::default()
+    };
+    let all = resolve_clients(&prefs, &installed, |_| true, |_| true);
+    assert_eq!(option(&all, "ssh", "auto").client, "putty");
+    assert_eq!(option(&all, "web", "auto").client, "system");
+    assert!(option(&all, "web", "auto").found);
+    // Nothing detected: say so instead of naming a client that cannot start.
+    assert!(!option(&all, "vnc", "auto").found);
+    assert!(!option(&all, "rdp", "auto").found);
+
+    installed.putty = None;
+    let all = resolve_clients(&prefs, &installed, |_| true, |_| true);
+    assert_eq!(option(&all, "ssh", "auto").client, "openssh");
+    assert_eq!(
+        option(&all, "ssh", "auto").path.as_deref(),
+        Some("C:\\ssh.exe")
+    );
+}
+
+#[test]
+fn configured_and_custom_clients_do_not_fall_back() {
+    let mut prefs = TrayPreferences::default();
+    prefs
+        .clients
+        .rdp
+        .paths
+        .insert("mstsc".into(), "D:\\gone.exe".into());
+    prefs.clients.vnc.custom.push(CustomClient {
+        id: "mine".into(),
+        name: "Mine".into(),
+        path: "D:\\mine.exe".into(),
+        args: "{host}".into(),
+    });
+    prefs.clients.vnc.default = "custom:mine".into();
+    prefs.clients.ssh.default = "custom:deleted".into();
+    let installed = LaunchClients {
+        mstsc: Some("C:\\mstsc.exe".into()),
+        ..Default::default()
+    };
+    let all = resolve_clients(&prefs, &installed, |_| false, |_| true);
+    let rdp = option(&all, "rdp", "auto");
+    assert_eq!(rdp.path.as_deref(), Some("D:\\gone.exe"));
+    assert!(!rdp.found);
+    assert!(option(&all, "vnc", "custom:mine").found);
+    let saved = |proto: &str| {
+        all.iter()
+            .find(|p| p.proto == proto)
+            .unwrap()
+            .launcher
+            .clone()
+    };
+    assert_eq!(saved("vnc"), "custom:mine");
+    assert_eq!(saved("ssh"), "auto");
+}
