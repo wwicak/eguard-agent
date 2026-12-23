@@ -52,7 +52,7 @@ Design direction: `DESIGN.md`, ENERGY 1 / RHYTHM 2 / MOTION 1.
 
 - **Block 1:** measured "no" for em dashes, overflow, contrast, missing states, keyboard access and dead controls. Every action has a recorded click. Statistics, testimonials, FAQ, media, theme toggle: not present. No source was patched by script.
 - **Block 2:** no gradients, glow, glass or decorative motion. The one `box-shadow` is the selected-row marker. Pills are used for status only. Monospace is used for logs and raw errors.
-- **Block 3:** dials, design read and single accent are set in `DESIGN.md`. Focal point, whitespace and identity need a person to look: **open**.
+- **Block 3:** the dials are set in `DESIGN.md`, and primary blue is the only accent. Focal point, whitespace and identity need a person to look: **open**.
 - **Block 4:** no fabricated claims, generic calls to action or marketing words. "Looks generic" and "looks like a clone" need a person to look: **open**.
 
 The gate is therefore **not fully clean** until the visual review is done.
@@ -66,4 +66,4 @@ The gate is therefore **not fully clean** until the visual review is done.
 1. Visual review of the screenshots or the preview.
 2. A run in WebView2 on Windows, including Narrator and 200% scaling.
 3. The tray menu and tooltip in `tray.rs` still say "Not connected" when idle. They are outside this window and were not changed.
-4. `cargo fmt --check` reports `launcher.rs` near line 69. That code predates this branch and was left alone.
+4. `cargo fmt --check` fails in `launcher.rs`, `main.rs`, `state.rs`, `toast.rs` and `tray.rs`. The `launcher.rs` line 69 case predates this branch; the others were not traced. None were reformatted here.
